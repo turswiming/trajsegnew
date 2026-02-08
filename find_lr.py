@@ -284,7 +284,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--min_lr",
         type=float,
-        default=1e-8,
+        default=1e-10,
         help="Minimum learning rate to test (default: 1e-6)"
     )
     parser.add_argument(

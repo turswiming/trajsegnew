@@ -18,9 +18,9 @@ model:
 
 # Training
 training:
-  batch_size: 8
+  batch_size: 12
   num_epochs: 30
-  learning_rate: 2e-5
+  learning_rate: 6e-5
   weight_decay: 1e-4
   num_workers: 4
   save_every: 10
@@ -43,16 +43,16 @@ loss:
   
   # Flow smooth loss config
   flow_smooth:
-    each_mask_item_gradient: 0
-    sum_mask_item_gradient: 1
+    each_mask_item_gradient: 1
+    sum_mask_item_gradient: 0
     each_mask_item_loss: "L2"
     sum_mask_item_loss: "L2"
     scale_flow_grad: 1.0
-    square_mask: false
+    square_mask: true
     normalize_flow: true
     singular_value_loss_gradient: 0.0
     sparse_filter_ratio: 0.0
-    downsample_ratio: 1
+    downsample_ratio: 4
   
   # Point smooth loss config
   point_smooth:

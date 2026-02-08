@@ -45,14 +45,14 @@ def visualize_bev_train(points, flow, save_path=None):
     
     # 归一化流向量以便可视化
     flow_magnitude = np.sqrt(flow_x**2 + flow_y**2)
-    # max_magnitude = np.percentile(flow_magnitude, 95)  # 使用95分位数避免异常值
-    # if max_magnitude > 0:
-    #     scale = 1.0 / max_magnitude
-    #     flow_x_scaled = flow_x * scale * 2.0  # 放大2倍以便看清
-    #     flow_y_scaled = flow_y * scale * 2.0
-    # else:
-    flow_x_scaled = flow_x
-    flow_y_scaled = flow_y
+    max_magnitude = np.percentile(flow_magnitude, 95)  # 使用95分位数避免异常值
+    if max_magnitude > 0:
+        scale = 1.0 / max_magnitude
+        flow_x_scaled = flow_x * scale * 2.0  # 放大2倍以便看清
+        flow_y_scaled = flow_y * scale * 2.0
+    else:
+        flow_x_scaled = flow_x
+        flow_y_scaled = flow_y
     
     # 绘制流向量（使用颜色表示大小）
     quiver = ax.quiver(x_flow, y_flow, flow_x_scaled, flow_y_scaled, 
@@ -171,15 +171,18 @@ def main():
     train_dataset = SegTrainDataset(train_dir, num_points=32768)
     print(f"Train dataset size: {len(train_dataset)}")
     
-    # 可视化训练集的几个样本
-    num_train_samples = min(3, len(train_dataset))
-    for i in range(num_train_samples):
-        print(f"\nProcessing train sample {i+1}/{num_train_samples}...")
-        sample = train_dataset[i]
+    # 可视化训练集的几个样本（随机采样）
+    num_train_samples = min(30, len(train_dataset))
+    import random
+    random_indices = random.sample(range(len(train_dataset)), num_train_samples)
+    
+    for i, idx in enumerate(random_indices):
+        print(f"\nProcessing train sample {i+1}/{num_train_samples} (index {idx})...")
+        sample = train_dataset[idx]
         points = sample['pc']
         flow = sample['flow']
         
-        save_path = os.path.join(output_dir, f"train_bev_sample_{i+1}.png")
+        save_path = os.path.join(output_dir, f"train_bev_sample_{i+1}_idx{idx}.png")
         visualize_bev_train(points, flow, save_path=save_path)
     
     print("\n" + "=" * 60)
@@ -190,15 +193,18 @@ def main():
     val_dataset = SegValDataset(val_dir, num_points=32768)
     print(f"Val dataset size: {len(val_dataset)}")
     
-    # 可视化验证集的几个样本
-    num_val_samples = min(3, len(val_dataset))
-    for i in range(num_val_samples):
-        print(f"\nProcessing val sample {i+1}/{num_val_samples}...")
-        sample = val_dataset[i]
+    # 可视化验证集的几个样本（随机采样）
+    num_val_samples = min(30, len(val_dataset))
+    import random
+    random_indices = random.sample(range(len(val_dataset)), num_val_samples)
+    
+    for i, idx in enumerate(random_indices):
+        print(f"\nProcessing val sample {i+1}/{num_val_samples} (index {idx})...")
+        sample = val_dataset[idx]
         points = sample['pc']
         instance_label = sample['instance_label']
         
-        save_path = os.path.join(output_dir, f"val_bev_sample_{i+1}.png")
+        save_path = os.path.join(output_dir, f"val_bev_sample_{i+1}_idx{idx}.png")
         visualize_bev_val(points, instance_label, save_path=save_path)
     
     print("\n" + "=" * 60)

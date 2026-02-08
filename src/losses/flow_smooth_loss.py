@@ -138,12 +138,24 @@ class FlowSmoothLoss(nn.Module):
         scene_flows = flow
 
         #根据sceneflow的幅度筛选top-10%的点去计算
-        magnitudes = [torch.norm(sf, dim=-1) for sf in scene_flows]
         magnitude_masks = []
-        for mag in magnitudes:
-            threshold = torch.quantile(mag, 0.90)
-            magnitude_mask = mag >= threshold
-            magnitude_masks.append(magnitude_mask)
+        for i in range(batch_size):
+            #fix ego motion
+            with torch.no_grad():
+                points_homogeneous = torch.cat((point_position[i], torch.ones((point_position[i].shape[0], 1), device=self.device)), dim=1)  # [N, 4]
+                flow_homogeneous = torch.cat((scene_flows[i], torch.zeros((scene_flows[i].shape[0], 1), device=self.device)), dim=1)  # [N, 4]
+                transform_matrix = torch.linalg.lstsq(points_homogeneous, points_homogeneous + flow_homogeneous).solution  # [4, 4]
+                flow_transformed = (transform_matrix.T @ points_homogeneous.T).T - points_homogeneous  # [N, 4]
+                flow_diff = flow_transformed[:, :3] - scene_flows[i]  # [N, 3]
+                #if mag is empty
+                magnitude = torch.norm(flow_diff, dim=1)
+                #if mag is empty
+                if magnitude.numel() == 0:
+                    magnitude_masks.append(torch.zeros_like(magnitude, dtype=torch.bool))
+                    continue
+                threshold = torch.quantile(magnitude, 0.6)
+                magnitude_mask = magnitude >= threshold
+                magnitude_masks.append(magnitude_mask)
             pass
 
         total_loss = torch.tensor(0.0, device=self.device)
@@ -264,5 +276,10 @@ class FlowSmoothLoss(nn.Module):
         y = point_position[..., 1].view(-1)
         z = point_position[..., 2].view(-1)
         
-        emb = torch.stack([x, y, z, torch.ones_like(x)], dim=1)
+        emb = torch.stack(
+            [x, y, z, 
+            #  x**2,y**2,z**2,
+            #  x*y,x*z,y*z,
+             torch.ones_like(x)
+             ], dim=1)
         return emb

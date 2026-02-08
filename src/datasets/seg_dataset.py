@@ -7,7 +7,7 @@ import os
 import logging
 import pickle
 
-Split_into_4_part = False
+Split_into_4_part = True
 point_cloud_range = [-51.2, -51.2, -3, 51.2, 51.2, 3]
 
 class SegTrainDataset(Dataset):
