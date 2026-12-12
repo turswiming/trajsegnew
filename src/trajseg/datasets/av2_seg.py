@@ -160,7 +160,7 @@ class SegValDataset(Dataset):
             flow = group["flow"][:]
             instance_label = group["instance_label"][:]
             eval_mask = (
-                group["eval_mask"][:].astype(bool)
+                group["eval_mask"][:].reshape(-1).astype(bool)
                 if "eval_mask" in group
                 else np.ones(points.shape[0], dtype=bool)
             )
