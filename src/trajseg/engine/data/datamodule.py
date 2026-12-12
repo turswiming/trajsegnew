@@ -10,7 +10,6 @@ from torch.utils.data import DataLoader
 
 from trajseg.core import ExperimentConfig, PointBatch
 from trajseg.engine.data.av2 import SegTrainDataset, SegValDataset
-from trajseg.engine.data.samplers import FileGroupedShuffleSampler
 from trajseg.engine.data.synthetic import SyntheticRigidSceneDataset
 
 
@@ -86,25 +85,10 @@ class SegmentationDataModule(L.LightningDataModule):
 
     def train_dataloader(self) -> DataLoader:
         num_workers = self.config.training.num_workers
-        sampler = None
-        shuffle = True
-        if (
-            self.config.data.file_grouped_shuffle
-            and isinstance(self.train_dataset, SegTrainDataset)
-            and self.train_dataset.items
-        ):
-            sampler = FileGroupedShuffleSampler(
-                self.train_dataset.items,
-                group_size=self.config.data.file_group_size,
-                seed=self.config.seed,
-            )
-            shuffle = False
-
         return DataLoader(
             self.train_dataset,
             batch_size=self.config.training.batch_size,
-            shuffle=shuffle,
-            sampler=sampler,
+            shuffle=True,
             num_workers=num_workers,
             persistent_workers=(num_workers > 0),
             pin_memory=False,

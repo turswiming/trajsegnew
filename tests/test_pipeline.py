@@ -12,7 +12,6 @@ from omegaconf.errors import ConfigKeyError
 
 from trajseg.core import PointBatch, load_config
 from trajseg.engine import (
-    FileGroupedShuffleSampler,
     MaskHealthCallback,
     PerfMonitorCallback,
     build_datamodule,
@@ -98,14 +97,12 @@ def test_config_strict_ssot_and_typed_validation() -> None:
         load_config(overrides=["model.transformer_embed_dim=30", "model.transformer_n_head=8"])
 
 
-def test_file_grouped_shuffle_sampler_covers_all_indices() -> None:
-    items = [(f"file_{f}.h5", f"frame_{k}") for f in range(10) for k in range(5)]
-    sampler = FileGroupedShuffleSampler(items, group_size=3, seed=7)
-    epoch0 = list(sampler)
-    epoch1 = list(sampler)
-    assert sorted(epoch0) == list(range(len(items)))
-    assert sorted(epoch1) == list(range(len(items)))
-    assert epoch0 != epoch1
+def test_train_dataloader_uses_pure_iid_global_shuffle() -> None:
+    cfg = load_config(overrides=["device=cpu", "training.num_workers=0", "training.batch_size=4"])
+    datamodule = build_datamodule(cfg, use_synthetic=True)
+    datamodule.setup("fit")
+    loader = datamodule.train_dataloader()
+    assert isinstance(loader.sampler, torch.utils.data.RandomSampler)
 
 
 @pytest.mark.parametrize("query_level", ["voxel", "point"])

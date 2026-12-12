@@ -26,8 +26,6 @@ class DataConfig:
     max_val_samples: int | None = MISSING
     num_segments: int = MISSING
     point_cloud_range: list[float] = MISSING
-    file_grouped_shuffle: bool = MISSING
-    file_group_size: int = MISSING
     h5_cache_size: int = MISSING
 
     def validate(self) -> None:
@@ -40,8 +38,6 @@ class DataConfig:
                 )
         if self.num_segments < 2:
             raise ValueError(f"data.num_segments must be >= 2, got {self.num_segments}")
-        if self.file_group_size < 1:
-            raise ValueError(f"data.file_group_size must be >= 1, got {self.file_group_size}")
         if self.h5_cache_size < 1:
             raise ValueError(f"data.h5_cache_size must be >= 1, got {self.h5_cache_size}")
 

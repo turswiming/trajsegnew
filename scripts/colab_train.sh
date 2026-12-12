@@ -2,6 +2,9 @@
 # Sync and launch trajseg training on a Google Colab GPU VM via `google-colab-cli`.
 # Usage:
 #   ./scripts/colab_train.sh [SESSION_NAME] [GPU_TYPE] [EXTRA_TRAIN_ARGS...]
+# Optional GCS dataset mount (read-only gcsfuse with local NVMe file cache):
+#   GCS_BUCKET=paper-seg-av2 GCS_SA_KEY=~/.config/trajseg/paper-seg-gcs-sa.json \
+#     ./scripts/colab_train.sh trajseg-l4 L4 data.train_dir=/content/gcs_data/seg_train ...
 # Example:
 #   ./scripts/colab_train.sh trajseg A100 --synthetic training.num_epochs=2
 
@@ -71,6 +74,38 @@ colab ssh -s "${SESSION}" -- bash -lc '
   fi
   python3 -c "from trajseg.modeling.backbones import HAS_SPCONV; from trajseg.math import HAS_PYKEOPS; print(\"[colab] HAS_SPCONV:\", HAS_SPCONV, \"HAS_PYKEOPS:\", HAS_PYKEOPS)"
 '
+
+if [[ -n "${GCS_BUCKET:-}" ]]; then
+  GCS_SA_KEY="${GCS_SA_KEY:-${HOME}/.config/trajseg/paper-seg-gcs-sa.json}"
+  GCS_PREFIX="${GCS_PREFIX:-av2_seg}"
+  GCS_CACHE_MB="${GCS_CACHE_MB:-165000}"
+  echo "[colab] Mounting gs://${GCS_BUCKET}/${GCS_PREFIX} via gcsfuse (cache=${GCS_CACHE_MB} MiB)..."
+  colab upload -s "${SESSION}" "${GCS_SA_KEY}" /root/.config/trajseg/gcs-sa.json
+  colab ssh -s "${SESSION}" -- bash -lc "
+    set -euo pipefail
+    chmod 600 /root/.config/trajseg/gcs-sa.json
+    if ! command -v gcsfuse >/dev/null 2>&1; then
+      apt-get update -qq && apt-get install -y -qq lsb-release gnupg curl fuse >/dev/null
+      curl -fsSL https://packages.cloud.google.com/apt/doc/apt-key.gpg | gpg --dearmor -o /usr/share/keyrings/cloud.google.gpg
+      echo \"deb [signed-by=/usr/share/keyrings/cloud.google.gpg] https://packages.cloud.google.com/apt gcsfuse-\$(lsb_release -c -s) main\" > /etc/apt/sources.list.d/gcsfuse.list
+      apt-get update -qq && apt-get install -y -qq gcsfuse >/dev/null
+    fi
+    mkdir -p /content/gcs_data /content/gcs_cache
+    if ! mountpoint -q /content/gcs_data; then
+      GOOGLE_APPLICATION_CREDENTIALS=/root/.config/trajseg/gcs-sa.json gcsfuse \
+        --implicit-dirs \
+        --only-dir \"${GCS_PREFIX}\" \
+        -o ro \
+        --cache-dir /content/gcs_cache \
+        --file-cache-max-size-mb \"${GCS_CACHE_MB}\" \
+        --file-cache-cache-file-for-range-read true \
+        --stat-cache-max-size-mb 64 \
+        --metadata-cache-ttl-secs -1 \
+        \"${GCS_BUCKET}\" /content/gcs_data
+    fi
+    ls -la /content/gcs_data
+  "
+fi
 
 echo "[colab] Running trajseg-train $* ..."
 colab ssh -s "${SESSION}" -- bash -lc "export CUMM_DISABLE_JIT=1 SPCONV_DISABLE_JIT=1 && cd /content/trajsegnew && trajseg-train $*"

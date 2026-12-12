@@ -63,7 +63,7 @@ trajsegnew/
 │   │   ├── losses/                   #   FlowSmoothLoss, PointSmoothLoss, TrajectoryLoss3D, LossComposer
 │   │   └── metrics/                  #   OGC all/moving/static mIoU (decoupled from losses)
 │   ├── engine/                       # Layer 4: Lightning orchestration, data, callbacks, DI
-│   │   ├── data/                     #   AV2 H5 datasets, H5HandleCache, FileGroupedShuffleSampler, DataModule
+│   │   ├── data/                     #   AV2 H5 datasets, H5HandleCache, pure IID DataModule
 │   │   ├── callbacks.py              #   Zero-sync PerfMonitorCallback & MaskHealthCallback
 │   │   ├── lightning_task.py         #   Minimal SegmentationTask(LightningModule)
 │   │   └── factory.py                #   Single dependency-injection assembly entry point

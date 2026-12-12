@@ -3,7 +3,6 @@
 from .callbacks import MaskHealthCallback, PerfMonitorCallback
 from .data import (
     DEFAULT_POINT_CLOUD_RANGE,
-    FileGroupedShuffleSampler,
     H5HandleCache,
     SegmentationDataModule,
     SegTrainDataset,
@@ -23,7 +22,6 @@ from .logging import setup_logger
 
 __all__ = [
     "DEFAULT_POINT_CLOUD_RANGE",
-    "FileGroupedShuffleSampler",
     "H5HandleCache",
     "MaskHealthCallback",
     "PerfMonitorCallback",
