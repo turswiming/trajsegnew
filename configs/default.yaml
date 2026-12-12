@@ -81,9 +81,17 @@ loss:
       loss_norm: 1
 
   trajectory:
-    r: 5
-    criterion: "L2"
+    steps: [2, 4]        # Multi-step horizons (SSL_trajectory_step_t - step_0)
+    step_decay: 0.7      # Weight decay per horizon to account for drift
     downsample_ratio: 4
+    irls_iters: 3
+    huber_delta: 0.12
+    damping: 1.0e-3
+    ego_irls_iters: 4
+    ego_motion_threshold: 0.05
+    background_sample_weight: 0.15
+    foreground_boost: 4.0
+    differentiable_gn_step: false
 
 paths:
   log_dir: "logs"

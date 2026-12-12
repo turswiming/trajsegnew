@@ -76,9 +76,11 @@ def test_auxiliary_losses_and_miou() -> None:
     ps_loss = PointSmoothLoss()(pcs=[pc], masks=[masks])
     assert torch.isfinite(ps_loss)
 
-    traj = torch.randn(5, 64, 3)
-    traj_loss = TrajectoryLoss3D(r=3, downsample_ratio=2)([traj], [masks], train=True)
+    multi_flows = torch.randn(2, 64, 3) * 0.2
+    traj_loss = TrajectoryLoss3D(steps=(2, 4), downsample_ratio=2)([pc], [masks], [multi_flows])
     assert torch.isfinite(traj_loss)
+    traj_loss.backward()
+    assert masks.grad is not None and torch.isfinite(masks.grad).all()
 
     gt = torch.zeros(2, 120)
     gt[0, :60] = 1.0

@@ -147,10 +147,12 @@ class SegTrainDataset(Dataset):
         point_cloud_range: Sequence[float] = DEFAULT_POINT_CLOUD_RANGE,
         split_quadrants: bool = True,
         max_samples: int | None = None,
+        trajectory_steps: Sequence[int] = (),
     ) -> None:
         self.data_dir = str(data_dir)
         self.point_cloud_range = tuple(float(v) for v in point_cloud_range)
         self.split_quadrants = split_quadrants
+        self.trajectory_steps = tuple(int(s) for s in trajectory_steps)
         self.files = sorted(glob.glob(os.path.join(self.data_dir, "*_trajectories.h5")))
         self.items: list[tuple[str, str]] = []
         self._h5_cache = _H5HandleCache(max_open=8)
@@ -197,18 +199,20 @@ class SegTrainDataset(Dataset):
             flow = group["SSL_trajectory_step_1"][:] - points
         else:
             flow = np.zeros_like(points)
-        trajectory = (
-            group["SSL_long_term_trajectory"][:]
-            if "SSL_long_term_trajectory" in group
-            else None
-        )
+
+        multi_flows_list: list[np.ndarray] = []
+        for step_idx in self.trajectory_steps:
+            step_key = f"SSL_trajectory_step_{step_idx}"
+            if step_key in group:
+                multi_flows_list.append(group[step_key][:] - points)
+        multi_flows = np.stack(multi_flows_list, axis=0) if multi_flows_list else None
 
         if self.split_quadrants:
             q_mask = _select_quadrant_mask(points, idx)
             points = points[q_mask]
             flow = flow[q_mask]
-            if trajectory is not None:
-                trajectory = _slice_trajectory_points(trajectory, q_mask)
+            if multi_flows is not None:
+                multi_flows = multi_flows[:, q_mask]
 
         bbox_mask = _bounding_box_mask(points, self.point_cloud_range)
         points = points[bbox_mask]
@@ -218,19 +222,10 @@ class SegTrainDataset(Dataset):
             "pc": torch.from_numpy(np.ascontiguousarray(points)).float(),
             "flow": torch.from_numpy(np.ascontiguousarray(flow)).float(),
         }
-        if trajectory is not None:
-            trajectory = _slice_trajectory_points(trajectory, bbox_mask)
-            sample["trajectories"] = torch.from_numpy(np.ascontiguousarray(trajectory)).float()
+        if multi_flows is not None:
+            multi_flows = multi_flows[:, bbox_mask]
+            sample["multi_flows"] = torch.from_numpy(np.ascontiguousarray(multi_flows)).float()
         return sample
-
-
-def _slice_trajectory_points(trajectory: np.ndarray, mask: np.ndarray) -> np.ndarray:
-    """Slice trajectory array supporting both `[T, N, 3]` and `[N, T, 3]` layouts."""
-    if trajectory.ndim == 3 and trajectory.shape[1] == mask.shape[0]:
-        return trajectory[:, mask]
-    if trajectory.ndim >= 2 and trajectory.shape[0] == mask.shape[0]:
-        return trajectory[mask]
-    return trajectory
 
 
 class SegValDataset(Dataset):

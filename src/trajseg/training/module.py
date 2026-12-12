@@ -68,12 +68,8 @@ class SegmentationLightningModule(L.LightningModule):
 
         traj_weight = float(config.loss.trajectory_weight)
         if traj_weight > 0.0:
-            traj_cfg = config.loss.trajectory
-            self.trajectory_loss_fn: TrajectoryLoss3D | None = TrajectoryLoss3D(
-                r=int(traj_cfg.r),
-                criterion=str(traj_cfg.criterion),
-                downsample_ratio=int(traj_cfg.downsample_ratio),
-            )
+            traj_cfg = OmegaConf.to_container(config.loss.trajectory, resolve=True)
+            self.trajectory_loss_fn: TrajectoryLoss3D | None = TrajectoryLoss3D(**traj_cfg)
         else:
             self.trajectory_loss_fn = None
 
@@ -144,8 +140,11 @@ class SegmentationLightningModule(L.LightningModule):
             metrics["point_smooth"] = float((ps_w * ps_loss).detach().item())
 
         traj_w = float(self.config.loss.trajectory_weight)
-        if self.trajectory_loss_fn is not None and traj_w > 0.0 and "trajectories" in batch:
-            traj_loss = self.trajectory_loss_fn(batch["trajectories"], masks_list, train=True)
+        if self.trajectory_loss_fn is not None and traj_w > 0.0 and "multi_flows" in batch:
+            multi_flows = [mf.to(self.device) for mf in batch["multi_flows"]]
+            traj_loss = self.trajectory_loss_fn(
+                pcs_list, masks_list, multi_flows, valid_masks=valid_masks_list
+            )
             total_loss = total_loss + traj_w * traj_loss
             metrics["trajectory"] = float((traj_w * traj_loss).detach().item())
 
@@ -382,11 +381,17 @@ class SegmentationDataModule(L.LightningDataModule):
         val_max = int(data_cfg.max_val_samples) if data_cfg.max_val_samples is not None else None
 
         if stage in (None, "fit"):
+            traj_steps = (
+                list(self.config.loss.trajectory.steps)
+                if float(self.config.loss.trajectory_weight) > 0.0
+                else []
+            )
             self.train_dataset = SegTrainDataset(
                 data_dir=data_cfg.train_dir,
                 point_cloud_range=pc_range,
                 split_quadrants=bool(data_cfg.train_split_quadrants),
                 max_samples=train_max,
+                trajectory_steps=traj_steps,
             )
             if len(self.train_dataset) == 0:
                 raise FileNotFoundError(
