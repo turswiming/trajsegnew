@@ -30,15 +30,13 @@ class DeltaFlowSeg(nn.Module):
         transformer_n_head: int = 8,
         input_pos_enc: bool = True,
         mask_temperature: float = 0.07,
-        backbone_type: str = "auto",
-        use_padding_mask: bool = True,
+        backbone_type: str = "spconv",
     ) -> None:
         super().__init__()
         self.voxel_size = tuple(float(v) for v in voxel_size)
         self.point_cloud_range = tuple(float(v) for v in point_cloud_range)
         self.voxel_spatial_shape = compute_grid_size(self.point_cloud_range, self.voxel_size)
         self.mask_temperature = float(mask_temperature)
-        self.use_padding_mask = bool(use_padding_mask)
 
         point_output_ch = int(planes[0])
         voxel_output_ch = int(planes[-1])
@@ -142,13 +140,12 @@ class DeltaFlowSeg(nn.Module):
                 padded_pos[b, :n_pts] = voxel_info_list[b]["points"]
                 real_points_mask[b, :n_pts] = True
 
-        key_padding_mask = ~real_points_mask if self.use_padding_mask else None
+        key_padding_mask = ~real_points_mask
         # Guard against all-padded rows in MultiheadAttention
-        if key_padding_mask is not None:
-            all_padded = key_padding_mask.all(dim=1)
-            if all_padded.any():
-                key_padding_mask = key_padding_mask.clone()
-                key_padding_mask[all_padded, 0] = False
+        all_padded = key_padding_mask.all(dim=1)
+        if all_padded.any():
+            key_padding_mask = key_padding_mask.clone()
+            key_padding_mask[all_padded, 0] = False
 
         slots = self.mf_head(padded_feats, padded_pos, key_padding_mask=key_padding_mask)
         slot_proj = self.object_mlp(slots.transpose(1, 2))  # [B, C, K]

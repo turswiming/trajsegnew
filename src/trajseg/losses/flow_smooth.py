@@ -43,7 +43,6 @@ class FlowSmoothLoss(nn.Module):
         slot_entropy_weight: float = 0.02,
         min_effective_slots: float = 2.0,
         differentiable_gn_step: bool = False,
-        **_kwargs,
     ) -> None:
         super().__init__()
         self.downsample_ratio = max(1, int(downsample_ratio))

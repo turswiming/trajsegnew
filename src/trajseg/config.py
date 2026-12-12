@@ -1,4 +1,4 @@
-"""Configuration loading and validation (Single Source of Truth)."""
+"""Configuration loading and strict SSOT validation."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import math
 from collections.abc import Sequence
 from pathlib import Path
 
+import torch
 from omegaconf import DictConfig, OmegaConf
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[2] / "configs" / "default.yaml"
@@ -26,12 +27,24 @@ def compute_grid_size(
     ]
 
 
+def resolve_accelerator(device: str) -> str:
+    """Strictly validate requested accelerator without silent GPU->CPU fallback."""
+    if device == "cuda":
+        if not torch.cuda.is_available():
+            raise RuntimeError("Config specifies device='cuda', but CUDA is not available.")
+        return "gpu"
+    if device == "cpu":
+        return "cpu"
+    raise ValueError(f"Unsupported device '{device}'. Expected 'cuda' or 'cpu'.")
+
+
 def load_config(
     config_path: str | Path | None = None,
     overrides: Sequence[str] | None = None,
 ) -> DictConfig:
-    """Load default config, merge optional user YAML, and apply CLI dotlist overrides."""
+    """Load default config in strict struct mode, merge optional YAML, and apply CLI overrides."""
     base_cfg = OmegaConf.load(DEFAULT_CONFIG_PATH)
+    OmegaConf.set_struct(base_cfg, True)
     if config_path is not None:
         user_path = Path(config_path)
         if user_path.resolve() != DEFAULT_CONFIG_PATH.resolve():

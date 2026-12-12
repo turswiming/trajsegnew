@@ -6,10 +6,9 @@ import argparse
 from collections.abc import Sequence
 
 import lightning as L
-import torch
 from lightning.pytorch.tuner import Tuner
 
-from trajseg.config import load_config
+from trajseg.config import load_config, resolve_accelerator
 from trajseg.training import SegmentationDataModule, SegmentationLightningModule
 
 
@@ -27,14 +26,15 @@ def cli_main(argv: Sequence[str] | None = None) -> None:
     config = load_config(args.config, overrides=args.overrides)
     config.training.lr_scheduler.type = "none"
 
-    L.seed_everything(int(config.get("seed", 42)), workers=True)
+    L.seed_everything(int(config.seed), workers=True)
+    accelerator = resolve_accelerator(str(config.device))
     module = SegmentationLightningModule(config)
     datamodule = SegmentationDataModule(config, use_synthetic=args.synthetic)
 
-    use_gpu = str(config.get("device", "cuda")) == "cuda" and torch.cuda.is_available()
     trainer = L.Trainer(
-        accelerator="gpu" if use_gpu else "cpu",
+        accelerator=accelerator,
         devices=1,
+        precision=str(config.training.precision),
         logger=False,
         enable_model_summary=False,
     )

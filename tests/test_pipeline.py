@@ -1,15 +1,36 @@
-"""End-to-end model, loss, and Lightning pipeline verification tests."""
+"""End-to-end model, loss, config SSOT, and Lightning pipeline verification tests."""
 
 from __future__ import annotations
 
 import lightning as L
+import pytest
 import torch
+from omegaconf.errors import ConfigKeyError
 
 from trajseg.config import load_config
-from trajseg.losses import InvarianceLoss, PointSmoothLoss, TrajectoryLoss3D
-from trajseg.models import DeltaFlowSeg
+from trajseg.datasets import FileGroupedShuffleSampler
+from trajseg.losses import PointSmoothLoss, TrajectoryLoss3D
+from trajseg.models import DeltaFlowSeg, build_voxel_backbone
 from trajseg.training import SegmentationDataModule, SegmentationLightningModule
 from trajseg.utils import calculate_miou, prepare_point_dict
+
+
+def test_config_strict_ssot_and_no_auto_backbone() -> None:
+    with pytest.raises(ConfigKeyError):
+        load_config(overrides=["loss.flow_smooth.nonexistent_key=123"])
+
+    with pytest.raises(ValueError, match="Unknown model.backbone"):
+        build_voxel_backbone((16, 16), (1,), backbone_type="auto")
+
+
+def test_file_grouped_shuffle_sampler_covers_all_indices() -> None:
+    items = [(f"file_{f}.h5", f"frame_{k}") for f in range(10) for k in range(5)]
+    sampler = FileGroupedShuffleSampler(items, group_size=3, seed=7)
+    epoch0 = list(sampler)
+    epoch1 = list(sampler)
+    assert sorted(epoch0) == list(range(len(items)))
+    assert sorted(epoch1) == list(range(len(items)))
+    assert epoch0 != epoch1
 
 
 def test_deltaflow_seg_padding_mask_isolation_and_grad() -> None:
@@ -23,7 +44,6 @@ def test_deltaflow_seg_padding_mask_isolation_and_grad() -> None:
         transformer_n_head=4,
         backbone_type="fallback",
         input_pos_enc=True,
-        use_padding_mask=True,
     )
     model.eval()
 
@@ -56,9 +76,6 @@ def test_auxiliary_losses_and_miou() -> None:
     ps_loss = PointSmoothLoss()(pcs=[pc], masks=[masks])
     assert torch.isfinite(ps_loss)
 
-    inv_loss = InvarianceLoss()(masks.T.unsqueeze(0), masks.T.unsqueeze(0).detach())
-    assert torch.isfinite(inv_loss)
-
     traj = torch.randn(5, 64, 3)
     traj_loss = TrajectoryLoss3D(r=3, downsample_ratio=2)([traj], [masks], train=True)
     assert torch.isfinite(traj_loss)
@@ -83,9 +100,10 @@ def test_lightning_synthetic_fit_and_validate() -> None:
             "model.transformer_n_head=4",
             "data.num_segments=6",
             "training.batch_size=2",
+            "training.val_batch_size=2",
+            "training.precision=32-true",
             "training.num_epochs=1",
             "training.num_workers=0",
-            "training.save_vis_every_n_steps=0",
             "loss.flow_smooth.downsample_ratio=2",
         ]
     )
@@ -98,6 +116,7 @@ def test_lightning_synthetic_fit_and_validate() -> None:
         limit_val_batches=1,
         accelerator="cpu",
         devices=1,
+        precision="32-true",
         logger=False,
         enable_checkpointing=False,
         enable_progress_bar=False,

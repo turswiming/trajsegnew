@@ -1,14 +1,14 @@
-# Default configuration for trajseg (Single Source of Truth)
+# Single Source of Truth configuration for trajseg.
+# Strict struct mode is enforced: unknown keys or typos raise ConfigKeyError immediately.
 
 seed: 42
-device: "cuda"
+device: "cuda"  # "cuda" or "cpu" (fails fast if requested device is unavailable)
 
 data:
   train_dir: "data/av2_seg/seg_train"
   val_dir: "data/av2_seg/seg_val"
-  use_debug_datasets: false
-  debug_train_size: 100
-  debug_val_size: 20
+  max_train_samples: null  # null for full dataset, or integer cap for smoke tests
+  max_val_samples: null    # null for full dataset, or integer cap for smoke tests
   num_segments: 32
   # Shared spatial bounds [x_min, y_min, z_min, x_max, y_max, z_max] for Dataset & Voxelizer
   point_cloud_range: [-51.2, -51.2, -3.0, 51.2, 51.2, 4.2]
@@ -19,7 +19,7 @@ data:
 
 model:
   type: "deltaflow_seg"
-  backbone: "auto"  # "auto" uses MinkUNet if spconv is installed, else PointVoxelUNet
+  backbone: "spconv"  # "spconv" (MinkUNet, fails fast if missing) or "fallback" (CPU tests only)
   voxel_size: [0.2, 0.2, 0.2]
   planes: [16, 32, 64, 128, 256, 256, 128, 64, 32, 16]
   num_layer: [2, 2, 2, 2, 2, 2, 2, 2, 2]
@@ -30,9 +30,9 @@ model:
   mask_temperature: 0.07
 
 training:
-  batch_size: 12
+  batch_size: 8
   val_batch_size: 4
-  precision: "auto"  # "auto" uses bf16-mixed on Ampere/Ada/Hopper GPUs, else 32-true
+  precision: "bf16-mixed"  # "bf16-mixed", "16-mixed", or "32-true"
   num_epochs: 30
   learning_rate: 6.0e-5
   weight_decay: 1.0e-4
@@ -41,7 +41,6 @@ training:
   gradient_accumulation_steps: 1
   val_check_interval: 0.25
   val_max_batches: 100
-  save_vis_every_n_steps: 200
   resume_checkpoint: null
   lr_scheduler:
     type: "cosine_warmup"  # "cosine_warmup" or "none"
@@ -52,13 +51,10 @@ training:
 loss:
   flow_smooth_weight: 1.0
   point_smooth_weight: 0.2
-  invariance_weight: 0.0
   trajectory_weight: 0.0
 
   flow_smooth:
     downsample_ratio: 4
-    # Legacy Stage-1 options & Stage-2 SE(3) manifold options
-    mode: "se3_manifold"
     irls_iters: 3
     huber_delta: 0.08
     damping: 1.0e-3
@@ -67,6 +63,7 @@ loss:
     background_sample_weight: 0.15
     foreground_boost: 4.0
     slot_entropy_weight: 0.02
+    min_effective_slots: 2.0
     differentiable_gn_step: false
 
   point_smooth:
@@ -91,4 +88,3 @@ loss:
 paths:
   log_dir: "logs"
   checkpoint_dir: "checkpoints"
-  output_dir: "outputs"

@@ -221,8 +221,6 @@ class SegTrainDataset(Dataset):
         if trajectory is not None:
             trajectory = _slice_trajectory_points(trajectory, bbox_mask)
             sample["trajectories"] = torch.from_numpy(np.ascontiguousarray(trajectory)).float()
-        if self.split_quadrants:
-            sample["part"] = idx % 4
         return sample
 
 
@@ -304,8 +302,6 @@ class SegValDataset(Dataset):
             "instance_label": torch.from_numpy(np.ascontiguousarray(instance_label)).long(),
             "eval_mask": torch.from_numpy(np.ascontiguousarray(eval_mask)).bool(),
         }
-        if self.split_quadrants:
-            sample["part"] = idx % 4
         return sample
 
 

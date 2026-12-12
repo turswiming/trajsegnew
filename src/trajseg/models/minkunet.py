@@ -275,17 +275,17 @@ else:
 def build_voxel_backbone(
     planes: Sequence[int],
     num_layer: Sequence[int],
-    backbone_type: str = "auto",
+    backbone_type: str = "spconv",
 ) -> nn.Module:
-    """Instantiate MinkUNet (spconv) or pure-PyTorch fallback."""
+    """Strictly instantiate the configured voxel backbone (no silent fallback)."""
     if backbone_type == "spconv":
         if not HAS_SPCONV or MinkUNet is None:
-            raise ImportError("spconv is required when model.backbone='spconv'.")
+            raise ImportError(
+                "model.backbone='spconv' requires `spconv`, which is not importable in this environment."
+            )
         return MinkUNet(planes, num_layer)
     if backbone_type == "fallback":
         return FallbackVoxelBackbone(planes[0], planes[-1])
-    if backbone_type == "auto":
-        if HAS_SPCONV and MinkUNet is not None and torch.cuda.is_available():
-            return MinkUNet(planes, num_layer)
-        return FallbackVoxelBackbone(planes[0], planes[-1])
-    raise ValueError(f"Unknown backbone type: {backbone_type}")
+    raise ValueError(
+        f"Unknown model.backbone '{backbone_type}'. Expected 'spconv' or 'fallback'."
+    )

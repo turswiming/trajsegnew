@@ -55,7 +55,6 @@ trajsegnew/
 │   ├── losses/
 │   │   ├── flow_smooth.py        # SE(3) rigid-manifold flow smoothness & anti-collapse loss
 │   │   ├── point_smooth.py       # KNN + BallQuery spatial smoothness loss
-│   │   ├── invariance.py         # Multi-view Hungarian IoU invariance loss
 │   │   └── trajectory.py         # Low-rank 3D trajectory SVD loss
 │   ├── models/
 │   │   ├── voxel_encoder.py      # Pure-PyTorch DynamicVoxelizer + DynamicPillarFeatureNet
