@@ -1,0 +1,286 @@
+"""Supervised Hungarian-matched Cross-Entropy oracle check for DeltaFlowSeg on AV2 seg_val.
+
+Splits the 150 labeled AV2 `seg_val` scenes cleanly 80/20 at the *scene* level (120 train scenes,
+30 held-out val scenes, zero cross-frame leakage) and trains the exact `DeltaFlowSeg` architecture
+using instance-balanced Hungarian-matched Cross-Entropy to measure the network's supervised upper bound.
+"""
+
+from __future__ import annotations
+
+import argparse
+import math
+import os
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from scipy.optimize import linear_sum_assignment
+from torch.utils.data import DataLoader, Subset
+from torch.utils.tensorboard import SummaryWriter
+
+from trajseg.core import PointBatch, load_config
+from trajseg.engine import SegValDataset, build_model, collate_point_batch
+from trajseg.modeling import OGCEvalAccumulator
+
+
+def hungarian_balanced_ce_loss(
+    pred_logits_list: list[torch.Tensor],
+    pred_probs_list: list[torch.Tensor],
+    valid_masks_list: list[torch.Tensor],
+    batch: PointBatch,
+    min_points: int = 100,
+) -> tuple[torch.Tensor, float]:
+    """Compute per-instance balanced Hungarian-matched Cross-Entropy over valid eval points."""
+    assert batch.instance_labels is not None
+    device = pred_logits_list[0].device
+    losses: list[torch.Tensor] = []
+    matched_counts: list[int] = []
+
+    with torch.amp.autocast(device_type=device.type, enabled=False):
+        for b in range(len(pred_logits_list)):
+            logits = pred_logits_list[b].float()  # [K, N]
+            probs = pred_probs_list[b].detach().float()  # [K, N]
+            valid = valid_masks_list[b].bool()
+            if batch.eval_masks is not None:
+                valid = valid & batch.eval_masks[b].to(device).bool()
+            gt = batch.instance_labels[b].to(device).long()
+
+            logits_v = logits[:, valid]  # [K, N_v]
+            probs_v = probs[:, valid]  # [K, N_v]
+            gt_v = gt[valid]  # [N_v]
+            n_v = int(gt_v.shape[0])
+            k_slots = int(logits_v.shape[0])
+            if n_v < 4:
+                losses.append(logits.sum() * 0.0)
+                continue
+
+            uniq_ids, counts = torch.unique(gt_v, return_counts=True)
+            keep = counts >= min_points
+            uniq_ids = uniq_ids[keep]
+            counts = counts[keep]
+            if uniq_ids.numel() == 0:
+                losses.append(logits.sum() * 0.0)
+                continue
+
+            # If a rare frame has > K valid GT instances, keep top-K by point count
+            if uniq_ids.numel() > k_slots:
+                top_order = torch.argsort(counts, descending=True)[:k_slots]
+                uniq_ids = uniq_ids[top_order]
+
+            g_cnt = int(uniq_ids.numel())
+            gt_masks = (gt_v.unsqueeze(0) == uniq_ids.unsqueeze(1)).float()  # [G, N_v]
+
+            # Soft-Dice Hungarian matching between G GT instances and K predicted slots
+            with torch.no_grad():
+                inter = gt_masks @ probs_v.t()  # [G, K]
+                denom = gt_masks.sum(dim=1, keepdim=True) + probs_v.sum(dim=1).unsqueeze(0)
+                dice = (2.0 * inter) / denom.clamp_min(1.0)
+                cost = (-dice).cpu().numpy()
+                row_ind, col_ind = linear_sum_assignment(cost)
+
+            target = torch.full((n_v,), -100, dtype=torch.long, device=device)
+            inst_masks: list[torch.Tensor] = []
+            for r, c in zip(row_ind, col_ind, strict=True):
+                m_g = gt_v == uniq_ids[int(r)]
+                target[m_g] = int(c)
+                inst_masks.append(m_g)
+
+            ce_per_pt = F.cross_entropy(
+                logits_v.transpose(0, 1), target, ignore_index=-100, reduction="none"
+            )
+            inst_losses = [ce_per_pt[m_g].mean() for m_g in inst_masks]
+            losses.append(torch.stack(inst_losses).mean())
+            matched_counts.append(g_cnt)
+
+    mean_loss = torch.stack(losses).mean()
+    mean_g = float(np.mean(matched_counts)) if matched_counts else 0.0
+    return mean_loss, mean_g
+
+
+def split_dataset_by_scene(
+    dataset: SegValDataset, train_ratio: float = 0.8
+) -> tuple[Subset, Subset, int, int]:
+    """Deterministic scene-level split so train and val share ZERO driving sequences."""
+    scene_names = sorted({Path(fp).stem for fp, _ in dataset.items})
+    n_train_scenes = max(1, int(round(len(scene_names) * train_ratio)))
+    train_scenes = set(scene_names[:n_train_scenes])
+
+    train_idx = [i for i, (fp, _) in enumerate(dataset.items) if Path(fp).stem in train_scenes]
+    val_idx = [i for i, (fp, _) in enumerate(dataset.items) if Path(fp).stem not in train_scenes]
+    return Subset(dataset, train_idx), Subset(dataset, val_idx), n_train_scenes, len(scene_names) - n_train_scenes
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Supervised Cross-Entropy oracle check for DeltaFlowSeg.")
+    parser.add_argument("--val_dir", type=str, required=True)
+    parser.add_argument("--run_dir", type=str, required=True)
+    parser.add_argument("--epochs", type=int, default=10)
+    parser.add_argument("--batch_size", type=int, default=12)
+    parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--num_workers", type=int, default=6)
+    args = parser.parse_args()
+
+    cfg = load_config(
+        "configs/default.yaml",
+        overrides=[
+            f"data.val_dir={args.val_dir}",
+            f"training.batch_size={args.batch_size}",
+            f"training.val_batch_size={args.batch_size}",
+            f"training.num_workers={args.num_workers}",
+        ],
+    )
+    torch.manual_seed(cfg.seed)
+    np.random.seed(cfg.seed)
+    device = torch.device("cuda")
+
+    full_ds = SegValDataset(
+        data_dir=cfg.data.val_dir,
+        point_cloud_range=cfg.data.point_cloud_range,
+        h5_cache_size=cfg.data.h5_cache_size,
+        remove_ground=cfg.data.remove_ground,
+        ground_sensor_height=cfg.data.ground_sensor_height,
+    )
+    train_ds, val_ds, n_tr_sc, n_va_sc = split_dataset_by_scene(full_ds, train_ratio=0.8)
+    print(
+        f"[Oracle CE] Split {len(full_ds)} frames: train={len(train_ds)} ({n_tr_sc} scenes), "
+        f"val={len(val_ds)} ({n_va_sc} held-out scenes)",
+        flush=True,
+    )
+
+    train_loader = DataLoader(
+        train_ds,
+        batch_size=args.batch_size,
+        shuffle=True,
+        num_workers=args.num_workers,
+        persistent_workers=(args.num_workers > 0),
+        pin_memory=True,
+        collate_fn=collate_point_batch,
+    )
+    val_loader = DataLoader(
+        val_ds,
+        batch_size=8,
+        shuffle=False,
+        num_workers=args.num_workers,
+        persistent_workers=(args.num_workers > 0),
+        pin_memory=True,
+        collate_fn=collate_point_batch,
+    )
+
+    model = build_model(cfg).to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=cfg.training.weight_decay)
+    total_steps = args.epochs * len(train_loader)
+    warmup_steps = max(1, int(0.05 * total_steps))
+
+    def lr_lambda(step: int) -> float:
+        if step < warmup_steps:
+            return float(step + 1) / float(warmup_steps)
+        prog = min((step - warmup_steps) / float(max(total_steps - warmup_steps, 1)), 1.0)
+        return 0.01 + 0.99 * 0.5 * (1.0 + math.cos(math.pi * prog))
+
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+
+    log_dir = os.path.join(args.run_dir, "logs")
+    ckpt_dir = os.path.join(args.run_dir, "checkpoints")
+    os.makedirs(log_dir, exist_ok=True)
+    os.makedirs(ckpt_dir, exist_ok=True)
+    writer = SummaryWriter(log_dir=log_dir)
+
+    ev_cfg = cfg.eval
+    global_step = 0
+    best_miou = -1.0
+
+    for epoch in range(args.epochs):
+        model.train()
+        t_ep = time.perf_counter()
+        ep_losses: list[float] = []
+        for batch in train_loader:
+            batch = batch.to(device)
+            optimizer.zero_grad(set_to_none=True)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                pred = model(batch)
+                loss, mean_g = hungarian_balanced_ce_loss(
+                    pred.mask_logits,
+                    pred.pred_masks,
+                    pred.valid_masks,
+                    batch,
+                    min_points=ev_cfg.min_instance_points,
+                )
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.training.gradient_clip_val)
+            optimizer.step()
+            scheduler.step()
+
+            lv = float(loss.detach().item())
+            ep_losses.append(lv)
+            if global_step % 10 == 0:
+                writer.add_scalar("train/ce_loss_step", lv, global_step)
+                writer.add_scalar("train/matched_gt_count", mean_g, global_step)
+                writer.add_scalar("lr-AdamW", optimizer.param_groups[0]["lr"], global_step)
+            global_step += 1
+
+        # Full held-out validation on all 30 unseen scenes
+        model.eval()
+        ogc_eval = OGCEvalAccumulator()
+        val_losses: list[float] = []
+        active_counts: list[float] = []
+        with torch.no_grad():
+            for vb in val_loader:
+                vb = vb.to(device)
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    vpred = model(vb)
+                    vloss, _ = hungarian_balanced_ce_loss(
+                        vpred.mask_logits,
+                        vpred.pred_masks,
+                        vpred.valid_masks,
+                        vb,
+                        min_points=ev_cfg.min_instance_points,
+                    )
+                val_losses.append(float(vloss.item()))
+                for pm in vpred.voxel_pred_masks:
+                    if pm.shape[1] > 0:
+                        cnt = int((pm.argmax(dim=0).bincount(minlength=pm.shape[0]) >= 100).sum().item())
+                        active_counts.append(float(cnt))
+                ogc_eval.update(
+                    vpred,
+                    vb,
+                    motion_threshold=ev_cfg.moving_threshold,
+                    ego_irls_iters=ev_cfg.ego_irls_iters,
+                    ego_damping=ev_cfg.ego_damping,
+                    ego_downsample=ev_cfg.ego_downsample_ratio,
+                    min_points=ev_cfg.min_instance_points,
+                )
+
+        metrics = ogc_eval.compute()
+        val_ce = float(np.mean(val_losses))
+        act_cnt = float(np.mean(active_counts)) if active_counts else 0.0
+        writer.add_scalar("val/ce_loss", val_ce, global_step)
+        writer.add_scalar("val/active_slot_count", act_cnt, global_step)
+        for k, v in metrics.items():
+            writer.add_scalar(f"val/{k}", v, global_step)
+        writer.flush()
+
+        dt = time.perf_counter() - t_ep
+        print(
+            f"[Epoch {epoch + 1:02d}/{args.epochs} | step={global_step:4d} | {dt:.0f}s] "
+            f"tr_ce={np.mean(ep_losses):.4f} val_ce={val_ce:.4f} | "
+            f"miou={metrics.get('miou', 0.0):.4f} mov={metrics.get('miou_moving', 0.0):.4f} "
+            f"sta={metrics.get('miou_static', 0.0):.4f} pq={metrics.get('pq', 0.0):.4f} "
+            f"f1={metrics.get('f1', 0.0):.4f} prec={metrics.get('precision', 0.0):.4f} "
+            f"rec={metrics.get('recall', 0.0):.4f} act={act_cnt:.1f}",
+            flush=True,
+        )
+        if metrics.get("miou", -1.0) > best_miou:
+            best_miou = float(metrics["miou"])
+            torch.save(
+                {"epoch": epoch + 1, "global_step": global_step, "state_dict": model.state_dict(), "metrics": metrics},
+                os.path.join(ckpt_dir, "best_oracle.pt"),
+            )
+
+    writer.close()
+    print(f"[Oracle CE] Done! Best held-out val/miou = {best_miou:.4f}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
