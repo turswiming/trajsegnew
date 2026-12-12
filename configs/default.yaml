@@ -69,6 +69,7 @@ loss:
   point_smooth:
     warmup_start_step: 500
     warmup_end_step: 2500
+    max_points: 8192  # Random point cap per sample for O(N^2) pure-PyTorch KNN (null = all points)
     w_knn: 3.0
     w_ball_q: 1.0
     knn_loss_params:

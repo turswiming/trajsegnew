@@ -103,6 +103,7 @@ class NeighborLossConfig:
 class PointSmoothConfig:
     warmup_start_step: int = 500
     warmup_end_step: int = 2500
+    max_points: int | None = 8192
     w_knn: float = 3.0
     w_ball_q: float = 1.0
     knn_loss_params: NeighborLossConfig = field(
