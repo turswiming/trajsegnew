@@ -76,14 +76,24 @@ colab ssh -s "${SESSION}" -- bash -lc '
         ;;
     esac
   fi
+  # Ensure libnvrtc.so is discoverable by PyKeOps CUDA JIT compiler
+  NVRTC_SO="$(find /usr/local/cuda /usr/local/lib/python* /usr/lib -name "libnvrtc.so*" 2>/dev/null | head -n 1 || true)"
+  if [[ -n "${NVRTC_SO}" ]]; then
+    NVRTC_DIR="$(dirname "${NVRTC_SO}")"
+    ln -sf "${NVRTC_SO}" "${NVRTC_DIR}/libnvrtc.so" 2>/dev/null || true
+    ln -sf "${NVRTC_SO}" /usr/local/lib/libnvrtc.so 2>/dev/null || true
+    echo "${NVRTC_DIR}" > /etc/ld.so.conf.d/nvrtc-keops.conf
+    ldconfig 2>/dev/null || true
+  fi
   python3 -c "from trajseg.modeling.backbones import HAS_SPCONV; from trajseg.math import HAS_PYKEOPS; print(\"[colab] HAS_SPCONV:\", HAS_SPCONV, \"HAS_PYKEOPS:\", HAS_PYKEOPS)"
 '
 
 if [[ -n "${GCS_BUCKET:-}" ]]; then
   GCS_SA_KEY="${GCS_SA_KEY:-${HOME}/.config/trajseg/paper-seg-gcs-sa.json}"
-  GCS_PREFIX="${GCS_PREFIX:-av2_seg}"
+  GCS_PREFIX="${GCS_PREFIX:-av2_seg_compact}"
   GCS_CACHE_MB="${GCS_CACHE_MB:-185000}"
   echo "[colab] Mounting gs://${GCS_BUCKET}/${GCS_PREFIX} via gcsfuse (cache=${GCS_CACHE_MB} MiB)..."
+  colab ssh -s "${SESSION}" -- bash -lc "mkdir -p /root/.config/trajseg"
   colab upload -s "${SESSION}" "${GCS_SA_KEY}" /root/.config/trajseg/gcs-sa.json
   colab ssh -s "${SESSION}" -- bash -lc "
     set -euo pipefail
@@ -98,13 +108,13 @@ if [[ -n "${GCS_BUCKET:-}" ]]; then
     if ! mountpoint -q /content/gcs_data; then
       GOOGLE_APPLICATION_CREDENTIALS=/root/.config/trajseg/gcs-sa.json gcsfuse \
         --implicit-dirs \
-        --only-dir \"${GCS_PREFIX}\" \
+        --only-dir=\"${GCS_PREFIX}\" \
         -o ro \
-        --cache-dir /content/gcs_cache \
-        --file-cache-max-size-mb \"${GCS_CACHE_MB}\" \
-        --file-cache-cache-file-for-range-read true \
-        --stat-cache-max-size-mb 64 \
-        --metadata-cache-ttl-secs -1 \
+        --cache-dir=/content/gcs_cache \
+        --file-cache-max-size-mb=\"${GCS_CACHE_MB}\" \
+        --file-cache-cache-file-for-range-read=true \
+        --stat-cache-max-size-mb=64 \
+        --metadata-cache-ttl-secs=-1 \
         \"${GCS_BUCKET}\" /content/gcs_data
     fi
     ls -la /content/gcs_data
