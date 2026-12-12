@@ -13,6 +13,8 @@ data:
   # Shared spatial bounds [x_min, y_min, z_min, x_max, y_max, z_max] for Dataset & Voxelizer
   point_cloud_range: [-51.2, -51.2, -3.0, 51.2, 51.2, 4.2]
   h5_cache_size: 128
+  remove_ground: true          # Unsupervised Patchwork++ ground removal (train & val consistent)
+  ground_sensor_height: 1.85   # AV2 LiDAR roof sensor height above ground (meters)
 
 model:
   type: "deltaflow_seg"
@@ -26,18 +28,18 @@ model:
   transformer_n_head: 8
   input_pos_enc: true
   mask_temperature: 0.07
-  mask_embed_dim: null  # null = direct backbone dim (EXP001); int (e.g. 64) = 2-layer signed mask projection MLP (EXP002)
+  mask_embed_dim: 64    # 2-layer signed projection MLP (no final ReLU) so features span S^{63}
 
 training:
-  batch_size: 8
+  batch_size: 12
   val_batch_size: 8
   precision: "bf16-mixed"  # "bf16-mixed", "16-mixed", or "32-true"
   num_epochs: 30
-  learning_rate: 6.0e-5
+  learning_rate: 1.0e-4    # Scaled by sqrt(24 / 8) from 6e-5 for effective batch size 24
   weight_decay: 1.0e-4
   num_workers: 6
   gradient_clip_val: 1.0
-  gradient_accumulation_steps: 1  # Effective batch size = batch_size * gradient_accumulation_steps = 8
+  gradient_accumulation_steps: 2  # Logical batch size = 12 * 2 = 24 (portable across T4/L4/G4)
   val_check_interval: 0.25
   val_max_batches: 50
   log_every_n_steps: 10
@@ -45,36 +47,26 @@ training:
   resume_checkpoint: null
   lr_scheduler:
     type: "cosine_warmup"  # "cosine_warmup" or "none"
-    warmup_steps: 500
-    warmup_epochs: 0.0
+    warmup_steps: 0
+    warmup_epochs: 0.2     # ~180 optimizer steps at logical batch size 24
     min_lr_ratio: 1.0e-2
 
 loss:
   loss_level: "voxel"  # "voxel" (all losses on spatially uniform 0.2m voxels) or "point"
   flow_smooth_weight: 1.0
-  point_smooth_weight: 0.005
+  point_smooth_weight: 0.0005
   trajectory_weight: 0.0
 
   flow_smooth:
+    max_flow_norm: 4.0         # Physical speed sanity filter (m/frame, ~144 km/h; excludes 0.002% AV2 spikes)
+    composite_residual: true   # OGC composite ||sum_k M_k (R_k p + t_k) - q||_2^2 (3x stronger grad via diff GN)
     downsample_ratio: 1
-    irls_iters: 3
-    huber_delta: 0.08
     damping: 1.0e-3
-    ego_irls_iters: 4
-    ego_motion_threshold: 0.05
-    ego_motion_temperature: 0.02
-    background_sample_weight: 0.15
-    foreground_boost: 4.0
-    fg_bg_balance: null       # null = point-weighted mean (EXP001); float in (0,1) e.g. 0.5 = alpha*L_fg + (1-alpha)*L_bg
-    ego_anchor_slot0: false   # true = anchor slot 0 to self-supervised ego-motion SE(3), fit slots 1..K-1 on moving points (EXP003)
-    unused_fg_margin: 0.02    # residual margin added to empty foreground slots when ego_anchor_slot0=true so fallback (I,0) cannot steal BG
-    slot_entropy_weight: 0.02
-    min_effective_slots: 2.0
-    differentiable_gn_step: false
+    differentiable_gn_step: true
 
   point_smooth:
-    warmup_start_step: 500
-    warmup_end_step: 2500
+    warmup_start_step: 200     # ~Epoch 0.22 at logical batch size 24
+    warmup_end_step: 900       # ~Epoch 1.00 at logical batch size 24
     knn_backend: "keops"  # "keops" (O(N) VRAM exact GPU KNN), "chunked", or "pytorch3d"
     max_points: null      # null = keep all voxels/points (no subsampling)
     w_knn: 3.0
@@ -89,18 +81,13 @@ loss:
       loss_norm: 1
 
   trajectory:
-    steps: [2, 4]        # Multi-step horizons (SSL_trajectory_step_t - step_0)
-    step_decay: 0.7      # Weight decay per horizon to account for drift
+    steps: [2, 4]              # Multi-step horizons (SSL_trajectory_step_t - step_0)
+    step_decay: 0.7            # Weight decay per horizon to account for drift
+    max_flow_norm: 12.0
+    composite_residual: false
     downsample_ratio: 1
-    irls_iters: 3
-    huber_delta: 0.12
     damping: 1.0e-3
-    ego_irls_iters: 4
-    ego_motion_threshold: 0.05
-    ego_motion_temperature: 0.02
-    background_sample_weight: 0.15
-    foreground_boost: 4.0
-    differentiable_gn_step: false
+    differentiable_gn_step: true
 
 eval:
   min_instance_points: 100

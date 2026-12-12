@@ -18,6 +18,7 @@ class PointBatch:
     multi_flow_valid: list[Tensor] | None = None
     instance_labels: list[Tensor] | None = None
     eval_masks: list[Tensor] | None = None
+    input_masks: list[Tensor] | None = None
 
     @property
     def batch_size(self) -> int:
@@ -40,6 +41,7 @@ class PointBatch:
             multi_flow_valid=_pin(self.multi_flow_valid),
             instance_labels=_pin(self.instance_labels),
             eval_masks=_pin(self.eval_masks),
+            input_masks=_pin(self.input_masks),
         )
 
     def to(self, device: torch.device | str, non_blocking: bool = True) -> PointBatch:
@@ -55,6 +57,7 @@ class PointBatch:
             multi_flow_valid=_move(self.multi_flow_valid),
             instance_labels=_move(self.instance_labels),
             eval_masks=_move(self.eval_masks),
+            input_masks=_move(self.input_masks),
         )
 
 

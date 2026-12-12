@@ -151,8 +151,22 @@ class DeltaFlowSeg(nn.Module):
         device = pc_list[0].device
         dtype = pc_list[0].dtype
 
-        # 1. Dynamic voxelization + shared sparse 3D backbone
-        voxel_info_list = self.pc2voxel.voxelizer(pc_list)
+        # 1. Optional input masking (e.g., val-time unsupervised ground removal while keeping
+        #    full raw point cloud indexing for fair OGC evaluation) + dynamic voxelization.
+        input_masks = batch.input_masks
+        if input_masks is not None:
+            orig_idx_list: list[Tensor] = []
+            pc_in_list: list[Tensor] = []
+            for b, pc in enumerate(pc_list):
+                in_m = input_masks[b].to(device=pc.device, dtype=torch.bool)
+                orig_idx = torch.nonzero(in_m, as_tuple=False).squeeze(-1)
+                orig_idx_list.append(orig_idx)
+                pc_in_list.append(pc[orig_idx])
+        else:
+            orig_idx_list = []
+            pc_in_list = pc_list
+
+        voxel_info_list = self.pc2voxel.voxelizer(pc_in_list)
         (
             voxel_feats_sp,
             coors_batch_sp,
@@ -183,6 +197,8 @@ class DeltaFlowSeg(nn.Module):
             p2v = point_to_voxel_list[b]
             valid_pts = voxel_info_list[b]["points"]
             valid_idx = voxel_info_list[b]["point_idxes"]
+            if input_masks is not None:
+                valid_idx = orig_idx_list[b][valid_idx]
             v_pos = _scatter_mean_by_index(valid_pts, p2v, v_count)
 
             voxel_feats_per_sample.append(b_voxel_feats)
@@ -271,6 +287,12 @@ class DeltaFlowSeg(nn.Module):
                         # Upsample exact voxel logits to every original valid point
                         full_logits[:, valid_idx] = v_logits[:, p2v]
                         valid_mask[valid_idx] = True
+                        if input_masks is not None:
+                            # Assign ground-filtered points to the dominant (background) slot so
+                            # they neither create a phantom slot nor contaminate small object slots.
+                            dom_slot = v_probs.mean(dim=1).argmax()
+                            filtered_mask = ~valid_mask
+                            full_logits[dom_slot, filtered_mask] = 10.0
                     else:
                         v_probs = torch.empty((num_slots, 0), dtype=torch.float32, device=device)
                     out_voxel_probs.append(v_probs)

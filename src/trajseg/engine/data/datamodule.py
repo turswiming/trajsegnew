@@ -44,6 +44,7 @@ def collate_point_batch(samples: list[dict[str, torch.Tensor]]) -> PointBatch:
         if "instance_label" in samples[0]
         else None,
         eval_masks=[s["eval_mask"] for s in samples] if "eval_mask" in samples[0] else None,
+        input_masks=[s["input_mask"] for s in samples] if "input_mask" in samples[0] else None,
     )
 
 
@@ -79,6 +80,8 @@ class SegmentationDataModule(L.LightningDataModule):
                 max_samples=data_cfg.max_train_samples,
                 trajectory_steps=traj_steps,
                 h5_cache_size=data_cfg.h5_cache_size,
+                remove_ground=data_cfg.remove_ground,
+                ground_sensor_height=data_cfg.ground_sensor_height,
             )
             if len(self.train_dataset) == 0:
                 raise FileNotFoundError(
@@ -90,6 +93,8 @@ class SegmentationDataModule(L.LightningDataModule):
             point_cloud_range=data_cfg.point_cloud_range,
             max_samples=data_cfg.max_val_samples,
             h5_cache_size=data_cfg.h5_cache_size,
+            remove_ground=data_cfg.remove_ground,
+            ground_sensor_height=data_cfg.ground_sensor_height,
         )
         if len(self.val_dataset) == 0:
             raise FileNotFoundError(

@@ -326,3 +326,168 @@ def optimize_se3_irls(
         )
 
     return rot, trans
+
+
+def optimize_se3_l2_batched(
+    pts_list: list[Tensor],
+    tgt_list: list[Tensor],
+    weights_list: list[Tensor],
+    *,
+    damping: float = 1e-3,
+    min_weight: float = 1e-4,
+    differentiable_gn_step: bool = True,
+    max_step_norm: float = 0.5,
+) -> tuple[list[Tensor], list[Tensor]]:
+    """Batched pure-L2 SE(3) Kabsch + optional 1-step differentiable damped Gauss-Newton.
+
+    Consolidates cuSOLVER `svd` and `solve` across all `B` variable-length frames into one
+    `[sum_b K_b, 3, 3]` batched call each (eliminating serial per-sample launch bubbles while
+    avoiding zero-padding point FLOPs and SVD backward NaNs).
+    """
+    if not pts_list:
+        return [], []
+
+    device = pts_list[0].device
+    orig_dtype = pts_list[0].dtype
+    slot_counts = [int(w.shape[0]) for w in weights_list]
+    total_slots = sum(slot_counts)
+    if total_slots == 0:
+        return (
+            [torch.empty((0, 3, 3), dtype=orig_dtype, device=device) for _ in pts_list],
+            [torch.empty((0, 3), dtype=orig_dtype, device=device) for _ in pts_list],
+        )
+
+    # 1. Per-sample two-pass centered cross-covariances -> ONE batched [B*K, 3, 3] FP64 SVD.
+    with torch.no_grad():
+        cov_list: list[Tensor] = []
+        p_mean_list: list[Tensor] = []
+        q_mean_list: list[Tensor] = []
+        valid_list: list[Tensor] = []
+
+        for p, q, w in zip(pts_list, tgt_list, weights_list, strict=True):
+            k_b = int(w.shape[0])
+            if k_b == 0:
+                continue
+            p32 = p.to(torch.float32)
+            q32 = q.to(torch.float32)
+            w32 = w.to(torch.float32).clamp_min(0.0)
+            w_sum = w32.sum(dim=1, keepdim=True)
+            valid_slot = w_sum.squeeze(-1) > min_weight
+            w_norm = w32 / w_sum.clamp_min(min_weight)
+
+            p_mean = w_norm @ p32
+            q_mean = w_norm @ q32
+            p_c = p32.unsqueeze(0) - p_mean.unsqueeze(1)
+            q_c = q32.unsqueeze(0) - q_mean.unsqueeze(1)
+            cov = torch.bmm((w_norm.unsqueeze(-1) * q_c).transpose(1, 2), p_c)
+
+            cov_list.append(cov)
+            p_mean_list.append(p_mean)
+            q_mean_list.append(q_mean)
+            valid_list.append(valid_slot)
+
+        cov64 = torch.cat(cov_list, dim=0).to(torch.float64)
+        p_mean64 = torch.cat(p_mean_list, dim=0).to(torch.float64)
+        q_mean64 = torch.cat(q_mean_list, dim=0).to(torch.float64)
+        valid_all = torch.cat(valid_list, dim=0)
+
+        finite_cov = torch.isfinite(cov64).all(dim=(-2, -1))
+        use_svd = valid_all & finite_cov
+        eye64 = torch.eye(3, dtype=torch.float64, device=device).expand(total_slots, 3, 3)
+        safe_cov = torch.where(use_svd.view(total_slots, 1, 1), cov64, eye64)
+
+        u_mat, _, vh_mat = torch.linalg.svd(safe_cov, full_matrices=True)
+        det_sign = torch.linalg.det(u_mat @ vh_mat)
+        diag = torch.ones((total_slots, 3), dtype=torch.float64, device=device)
+        diag[:, 2] = torch.where(det_sign < 0, -1.0, 1.0)
+        rot_all = u_mat @ (diag.unsqueeze(-1) * vh_mat)
+        trans_all = q_mean64 - torch.einsum("kij,kj->ki", rot_all, p_mean64)
+
+        zero_t64 = torch.zeros((total_slots, 3), dtype=torch.float64, device=device)
+        rot_all = torch.where(use_svd.view(total_slots, 1, 1), rot_all, eye64).to(torch.float32)
+        trans_all = torch.where(use_svd.view(total_slots, 1), trans_all, zero_t64).to(torch.float32)
+
+    rot_init_list = list(torch.split(rot_all, slot_counts, dim=0))
+    trans_init_list = list(torch.split(trans_all, slot_counts, dim=0))
+
+    if not differentiable_gn_step:
+        return (
+            [r.to(orig_dtype) for r in rot_init_list],
+            [t.to(orig_dtype) for t in trans_init_list],
+        )
+
+    # 2. Single batched differentiable damped L2 Gauss-Newton step (exact implicit diff at Kabsch optimum).
+    h_rr_list: list[Tensor] = []
+    g_rot_list: list[Tensor] = []
+    g_trans_list: list[Tensor] = []
+    a_mean_list: list[Tensor] = []
+    w_norm_sum_list: list[Tensor] = []
+    active_list: list[Tensor] = []
+    eye3 = torch.eye(3, dtype=torch.float32, device=device)
+
+    for p, q, w, rot_b, trans_b in zip(
+        pts_list, tgt_list, weights_list, rot_init_list, trans_init_list, strict=True
+    ):
+        k_b = int(w.shape[0])
+        if k_b == 0:
+            continue
+        p32 = p.to(torch.float32)
+        q32 = q.to(torch.float32)
+        eff_w = w.to(torch.float32).clamp_min(0.0)
+        w_sum_raw = eff_w.sum(dim=1)
+        w_norm = eff_w / w_sum_raw.clamp_min(min_weight).unsqueeze(1)
+
+        p_tilde = apply_se3(rot_b, trans_b, p32)  # [K_b, N_b, 3]
+        residual = p_tilde - q32.unsqueeze(0)
+
+        a_mean = (w_norm.unsqueeze(-1) * p_tilde).sum(dim=1)
+        a_c = p_tilde - a_mean.unsqueeze(1)
+        a_c_sq = (a_c * a_c).sum(dim=-1)
+        w_ac = w_norm.unsqueeze(-1) * a_c
+
+        h_rr = (w_norm * a_c_sq).sum(dim=1).view(k_b, 1, 1) * eye3.unsqueeze(0) - torch.bmm(
+            w_ac.transpose(1, 2), a_c
+        )
+        g_rot = torch.linalg.cross(w_ac, residual, dim=-1).sum(dim=1)
+        g_trans = (w_norm.unsqueeze(-1) * residual).sum(dim=1)
+
+        h_rr_list.append(h_rr)
+        g_rot_list.append(g_rot)
+        g_trans_list.append(g_trans)
+        a_mean_list.append(a_mean)
+        w_norm_sum_list.append(w_norm.sum(dim=1, keepdim=True))
+        active_list.append((w_sum_raw > min_weight).unsqueeze(-1))
+
+    h_rr_all = torch.cat(h_rr_list, dim=0) + damping * eye3.unsqueeze(0)
+    g_rot_all = torch.cat(g_rot_list, dim=0)
+    g_trans_all = torch.cat(g_trans_list, dim=0)
+    a_mean_all = torch.cat(a_mean_list, dim=0)
+    w_norm_sum_all = torch.cat(w_norm_sum_list, dim=0)
+    active_all = torch.cat(active_list, dim=0)
+
+    delta_omega = torch.linalg.solve(
+        h_rr_all.to(torch.float64), -g_rot_all.to(torch.float64)
+    ).to(torch.float32)
+    delta_t_local = -g_trans_all / (w_norm_sum_all + damping)
+
+    delta_omega = torch.where(
+        active_all & torch.isfinite(delta_omega), delta_omega, torch.zeros_like(delta_omega)
+    )
+    delta_t_local = torch.where(
+        active_all & torch.isfinite(delta_t_local), delta_t_local, torch.zeros_like(delta_t_local)
+    )
+
+    rot_step_norm = torch.linalg.norm(delta_omega, dim=-1, keepdim=True)
+    rot_scale = torch.clamp(max_step_norm / rot_step_norm.clamp_min(1e-8), max=1.0)
+    delta_omega = delta_omega * rot_scale
+
+    d_rot = so3_exp(delta_omega)
+    new_rot_all = (d_rot @ rot_all).to(orig_dtype)
+    new_trans_all = (
+        torch.einsum("kij,kj->ki", d_rot, trans_all - a_mean_all) + a_mean_all + delta_t_local
+    ).to(orig_dtype)
+
+    return (
+        list(torch.split(new_rot_all, slot_counts, dim=0)),
+        list(torch.split(new_trans_all, slot_counts, dim=0)),
+    )

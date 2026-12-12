@@ -18,31 +18,20 @@ class TrajectoryLoss3D(nn.Module):
         self,
         steps: Sequence[int] = (2, 4),
         step_decay: float = 0.7,
-        downsample_ratio: int = 4,
-        irls_iters: int = 3,
-        huber_delta: float = 0.12,
+        max_flow_norm: float = 12.0,
+        composite_residual: bool = False,
+        downsample_ratio: int = 1,
         damping: float = 1e-3,
-        ego_irls_iters: int = 4,
-        ego_motion_threshold: float = 0.05,
-        ego_motion_temperature: float = 0.02,
-        background_sample_weight: float = 0.15,
-        foreground_boost: float = 4.0,
-        differentiable_gn_step: bool = False,
+        differentiable_gn_step: bool = True,
     ) -> None:
         super().__init__()
         self.steps = tuple(int(s) for s in steps)
         self.step_decay = float(step_decay)
         self.se3_loss = FlowSmoothLoss(
+            max_flow_norm=max_flow_norm,
+            composite_residual=composite_residual,
             downsample_ratio=downsample_ratio,
-            irls_iters=irls_iters,
-            huber_delta=huber_delta,
             damping=damping,
-            ego_irls_iters=ego_irls_iters,
-            ego_motion_threshold=ego_motion_threshold,
-            ego_motion_temperature=ego_motion_temperature,
-            background_sample_weight=background_sample_weight,
-            foreground_boost=foreground_boost,
-            slot_entropy_weight=0.0,
             differentiable_gn_step=differentiable_gn_step,
         )
 

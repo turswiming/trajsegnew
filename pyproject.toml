@@ -19,6 +19,7 @@ dependencies = [
     "tensorboard>=2.14.0",
     "tqdm>=4.65.0",
     "matplotlib>=3.7.0",
+    "pypatchworkpp==1.4.1",
 ]
 
 [project.optional-dependencies]

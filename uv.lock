@@ -3293,6 +3293,47 @@ wheels = [
 ]
 
 [[package]]
+name = "pypatchworkpp"
+version = "1.4.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.11.*'" },
+    { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/af/b0/d5b1d5199345e524621327832a678fe40b7d5bd0d361807484967439ad9f/pypatchworkpp-1.4.1.tar.gz", hash = "sha256:d855cf62bf0c2432a818f234fb18f1427548135e97a341bf9253c81d439f1649", size = 11839, upload-time = "2026-05-23T07:05:48.587Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/3b/fe/b999f5f264ff1828df56094df419537fafa867d264984f3227762ac2b11e/pypatchworkpp-1.4.1-cp310-cp310-macosx_11_0_arm64.whl", hash = "sha256:855dc0c5e2ca61665036d5ba6e54128714959c51dab3e54c5f7eaafedb28242b", size = 208042, upload-time = "2026-05-23T07:04:58.974Z" },
+    { url = "https://files.pythonhosted.org/packages/b3/11/7bf4add7da80efe99529f85de3d85740441b0edf5d4f0367fbb1407031d6/pypatchworkpp-1.4.1-cp310-cp310-manylinux_2_17_i686.manylinux2014_i686.whl", hash = "sha256:223af1b7f50181c14c30440e0f4abdf5066055db56d193c5a1d9acfb8e2395d6", size = 257105, upload-time = "2026-05-23T07:05:00.221Z" },
+    { url = "https://files.pythonhosted.org/packages/fc/f4/e6ffd92620fc89c57699072b0f3eeb8872cd16bf7091d547fa7698801020/pypatchworkpp-1.4.1-cp310-cp310-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:3166e68f1adc6ddac9587abd382cce84158214c2462bf3c3554c943db1b8d8b6", size = 248525, upload-time = "2026-05-23T07:05:01.285Z" },
+    { url = "https://files.pythonhosted.org/packages/e5/1b/18b6e996bc71b067bb5106acf4e80d42b6ad500343b4eb8f40b0fdc27436/pypatchworkpp-1.4.1-cp310-cp310-musllinux_1_2_i686.whl", hash = "sha256:538396768b84e3efcc6d5c91cf1a9549ffa8c73af899cb73ba63c3e3ae0ddad6", size = 1335816, upload-time = "2026-05-23T07:05:02.277Z" },
+    { url = "https://files.pythonhosted.org/packages/7b/56/14fd86c9d38d44f899db8b9a3fb741c3c096f8047a206891f4c6c6349bda/pypatchworkpp-1.4.1-cp310-cp310-musllinux_1_2_x86_64.whl", hash = "sha256:e5459e363193d01bc3d9f8cf218cd1608903cd378d729dcf00574c2432c68264", size = 1237610, upload-time = "2026-05-23T07:05:03.442Z" },
+    { url = "https://files.pythonhosted.org/packages/b3/fa/7b17a0328d4cd7403dbf52d1844e46cf6e985606ee63b85f2f35df7d4467/pypatchworkpp-1.4.1-cp310-cp310-win32.whl", hash = "sha256:c77a48dba7634cd24bd5f9acc39e93f166b29f838d923c6fedf7d250c95092c2", size = 213664, upload-time = "2026-05-23T07:05:04.802Z" },
+    { url = "https://files.pythonhosted.org/packages/0c/c4/1f0c46e74c7f3e66b7a0a8a9f37e465c27c73c1f0c91ddb614cf84b98ef5/pypatchworkpp-1.4.1-cp310-cp310-win_amd64.whl", hash = "sha256:d44dc4e40add54ee640e6374f99d512594f046d3df49f70c1288775ddae2f15d", size = 271522, upload-time = "2026-05-23T07:05:06.229Z" },
+    { url = "https://files.pythonhosted.org/packages/9a/5e/a9224fa44c3436373518e9a0fa32f19365bc970a9615158fc4ecd514b5be/pypatchworkpp-1.4.1-cp311-cp311-macosx_11_0_arm64.whl", hash = "sha256:bab1ab14cca8250f8e692f6f4f34d14ddddd7270776cef1ce22d8fa9cee2cb9e", size = 209192, upload-time = "2026-05-23T07:05:07.997Z" },
+    { url = "https://files.pythonhosted.org/packages/50/95/ae6a2a90bd8ad25a6bedac4275e38a1d84330ccdd64679c8b2095ea308b4/pypatchworkpp-1.4.1-cp311-cp311-manylinux_2_17_i686.manylinux2014_i686.whl", hash = "sha256:304dc2b7f6f813ef6850a3227f4040898b6292fd77f659d5f124869055212dbc", size = 257996, upload-time = "2026-05-23T07:05:09.268Z" },
+    { url = "https://files.pythonhosted.org/packages/dc/0d/68d26e3a81a821e3fc0f306aa53c19efc817367316bf415d97c0e5c3be4d/pypatchworkpp-1.4.1-cp311-cp311-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:4aad88e89a8151ca7fca4f124a3ad51d781ee1a76bb238fded94946cc7835490", size = 249369, upload-time = "2026-05-23T07:05:10.452Z" },
+    { url = "https://files.pythonhosted.org/packages/54/23/d7727932f14af7ae8df5a55752c8a445cee871ac8b84296013befb47fca8/pypatchworkpp-1.4.1-cp311-cp311-musllinux_1_2_i686.whl", hash = "sha256:b54c3ffda673c287759102c2c3b6f66545a5434d96ecae1b2439e6860044f2a8", size = 1336720, upload-time = "2026-05-23T07:05:11.698Z" },
+    { url = "https://files.pythonhosted.org/packages/55/08/f17590083f743890f64df7fbc7fe1817ec37e8a819918d398632d95a9507/pypatchworkpp-1.4.1-cp311-cp311-musllinux_1_2_x86_64.whl", hash = "sha256:f72119779a67abcaeadcfdd01688f419df05e115830a73ec768aa3db234d512c", size = 1238416, upload-time = "2026-05-23T07:05:12.781Z" },
+    { url = "https://files.pythonhosted.org/packages/52/fd/82a08ed7c5e8aa36626e371aaa6e26255d0891e4c75ad026a226256e93aa/pypatchworkpp-1.4.1-cp311-cp311-win32.whl", hash = "sha256:8fd0e79c1b37ae81e1edc0a707fdd1dda0a675efa4c32c7dc9e3a11a061e22cb", size = 214706, upload-time = "2026-05-23T07:05:13.835Z" },
+    { url = "https://files.pythonhosted.org/packages/ba/59/b42477b13b0a7a5131f1038d682465781580d13d8a9f309f9df967493cdf/pypatchworkpp-1.4.1-cp311-cp311-win_amd64.whl", hash = "sha256:da09e03661bf401838d7040e2ad499516d47ca0ab9bef77ab7e56f6a08049eab", size = 272382, upload-time = "2026-05-23T07:05:15.223Z" },
+    { url = "https://files.pythonhosted.org/packages/cb/c4/8406ed650466e54711bad277563d6cf24978ca7b9ca51ca3f6b5df015957/pypatchworkpp-1.4.1-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:cbb19a9804dafa68cbbf5997051a432f7416418454dde53b5e74baa5b7fd8d6e", size = 210647, upload-time = "2026-05-23T07:05:16.272Z" },
+    { url = "https://files.pythonhosted.org/packages/67/b8/98fb94edd5a2ecfa290b7094b0b7ee1e1768a97e656ae64f0eb0e5e20dc2/pypatchworkpp-1.4.1-cp312-cp312-manylinux_2_17_i686.manylinux2014_i686.whl", hash = "sha256:c830e05b9b7c6bd278c1abb80ec6bd951e70b97246f337260398041f00e7c240", size = 259104, upload-time = "2026-05-23T07:05:17.245Z" },
+    { url = "https://files.pythonhosted.org/packages/6e/d9/4305177036980ccc2ea2f31c2695f2a47e918adab328a11ee06aa7e32617/pypatchworkpp-1.4.1-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:33b836fe0413cdba2b1b5cd3ef22da478ffa946cb50e62031185cd9661396997", size = 249899, upload-time = "2026-05-23T07:05:18.725Z" },
+    { url = "https://files.pythonhosted.org/packages/75/6c/0bbbd7321ba04ef51dd380628e1f434f7920284026042a5bc8ecab165f3e/pypatchworkpp-1.4.1-cp312-cp312-musllinux_1_2_i686.whl", hash = "sha256:c92e80ffb3db8d6958fedb186f514c0d72cf37e2184ccdc1fdcd7d1d80a0cac9", size = 1337086, upload-time = "2026-05-23T07:05:20Z" },
+    { url = "https://files.pythonhosted.org/packages/98/70/62d64211465197679ec5a562a1951ff59b7919b5cf66241921867c615aad/pypatchworkpp-1.4.1-cp312-cp312-musllinux_1_2_x86_64.whl", hash = "sha256:c9031b75cc52020273ef8d37bcf2c4c838bd43d62f85eb76bd92f7b8b48ca2e5", size = 1238810, upload-time = "2026-05-23T07:05:21.416Z" },
+    { url = "https://files.pythonhosted.org/packages/45/60/32eae01427d408577e4e178a3c31fe3c3342994298c20600772c1c50b82f/pypatchworkpp-1.4.1-cp312-cp312-win32.whl", hash = "sha256:766b636f4e3413c516424463efff2b051670a6b495c56e9b8984abdafb202f26", size = 215855, upload-time = "2026-05-23T07:05:22.845Z" },
+    { url = "https://files.pythonhosted.org/packages/5c/02/2ed931aad9cb72814b5f9f35397016e35b29d7edf7b4775e8a67feda8728/pypatchworkpp-1.4.1-cp312-cp312-win_amd64.whl", hash = "sha256:96c342ec77ff34fd747050bbfa4ce51bb15c59f2e8463bc8e38fe09ff8738693", size = 274253, upload-time = "2026-05-23T07:05:23.914Z" },
+    { url = "https://files.pythonhosted.org/packages/de/3a/139f40e178459656ee952fefda6e4e1faeba389b152248d3bf36ebcd0bc7/pypatchworkpp-1.4.1-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:4d1c1c9aba6960b054208d367dddcc45f1b108aed704e393d07454d1ae4984fa", size = 210653, upload-time = "2026-05-23T07:05:24.949Z" },
+    { url = "https://files.pythonhosted.org/packages/37/bd/339b4bfd3e8ce1456b0ae782ad2ec57dc94dabec7aef5b08b83ea6a20075/pypatchworkpp-1.4.1-cp313-cp313-manylinux_2_17_i686.manylinux2014_i686.whl", hash = "sha256:0eea65d66641bed52bd03d09bac30007569d40f751bf8c921bc9abe6176b9f79", size = 259108, upload-time = "2026-05-23T07:05:26.043Z" },
+    { url = "https://files.pythonhosted.org/packages/94/97/4acfc89a9984f561b8564fd51fd0696950e42c1cf95f0edff37e5eaee6f9/pypatchworkpp-1.4.1-cp313-cp313-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:1fafd84278e26a59ade6552946cb5b0c87b915de5f87379da03b96208c8be41d", size = 249933, upload-time = "2026-05-23T07:05:27.043Z" },
+    { url = "https://files.pythonhosted.org/packages/d4/bf/d09e491f952778281f58de413fe7899cfaf5a9eca4ac7a10a4bf6a6ac629/pypatchworkpp-1.4.1-cp313-cp313-musllinux_1_2_i686.whl", hash = "sha256:849e054928cf046ab74e4f030cbeda8b4d9fa97d10eba69002b4d73205587817", size = 1337100, upload-time = "2026-05-23T07:05:28.12Z" },
+    { url = "https://files.pythonhosted.org/packages/1e/78/dfaa258e7882e31a82e146f4368a48f5d50e585dc33d6298a6938a0089b0/pypatchworkpp-1.4.1-cp313-cp313-musllinux_1_2_x86_64.whl", hash = "sha256:804838584be3ecbf2c685e714d5ac2cc25a6628e62c0db2250233d554772839e", size = 1238859, upload-time = "2026-05-23T07:05:29.571Z" },
+    { url = "https://files.pythonhosted.org/packages/78/9b/911c9dd8b2dfd063e7763fa85f8db09f0d0ebcbb420d65b1c21d056e0fa7/pypatchworkpp-1.4.1-cp313-cp313-win32.whl", hash = "sha256:c1420d86608fa78aa56a41642dd117197488d9f257eefe3cb78c9ffb32d401d6", size = 215879, upload-time = "2026-05-23T07:05:30.506Z" },
+    { url = "https://files.pythonhosted.org/packages/18/0a/d4a241f9afdcde73cdf46aae206561ee8a67bd2ff20b5341a62b06b8c5f0/pypatchworkpp-1.4.1-cp313-cp313-win_amd64.whl", hash = "sha256:da67f10f0ccf2ad9e652710c22ecc9442d1812939b1e6c85ea5a2c94075a5d17", size = 274248, upload-time = "2026-05-23T07:05:31.764Z" },
+]
+
+[[package]]
 name = "pytest"
 version = "9.2.0"
 source = { registry = "https://pypi.org/simple" }
@@ -4020,6 +4061,7 @@ dependencies = [
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.11.*'" },
     { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "omegaconf" },
+    { name = "pypatchworkpp" },
     { name = "scipy", version = "1.15.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "scipy", version = "1.17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.11.*'" },
     { name = "scipy", version = "1.18.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
@@ -4049,6 +4091,7 @@ requires-dist = [
     { name = "numpy", specifier = ">=1.24.0" },
     { name = "omegaconf", specifier = ">=2.3.0" },
     { name = "pykeops", marker = "extra == 'keops'", specifier = ">=2.2.3" },
+    { name = "pypatchworkpp", specifier = "==1.4.1" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.6.0" },
     { name = "scipy", specifier = ">=1.10.0" },

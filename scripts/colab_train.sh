@@ -57,6 +57,7 @@ colab ssh -s "${SESSION}" -- bash -lc '
     omegaconf==2.4.0 \
     pykeops==2.3 \
     keopscore==2.3 \
+    pypatchworkpp==1.4.1 \
     pytest==9.2.0
   if ! python3 -c "import spconv.pytorch" >/dev/null 2>&1; then
     CUDA_VER="$(python3 -c "import torch; print(torch.version.cuda or \"\")")"

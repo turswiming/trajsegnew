@@ -8,6 +8,7 @@ import torch.nn.functional as F
 from trajseg.math import (
     apply_se3,
     optimize_se3_irls,
+    optimize_se3_l2_batched,
     se3_exp,
     so3_exp,
     weighted_kabsch_se3,
@@ -136,7 +137,7 @@ def test_flow_smooth_loss_prefers_splitting_rigid_bodies_and_stable_grad() -> No
     pts = torch.cat([bg, car], dim=0)
     flow = torch.cat([bg_flow, car_flow], dim=0)
 
-    loss_fn = FlowSmoothLoss(downsample_ratio=1, slot_entropy_weight=0.05)
+    loss_fn = FlowSmoothLoss(downsample_ratio=1)
 
     # Case 1: Correct 2-slot rigid segmentation
     good_logits = torch.full((4, pts.shape[0]), -30.0)
@@ -208,87 +209,74 @@ def test_flow_smooth_loss_filters_nonfinite_flows() -> None:
     assert logits2.grad is not None and torch.isfinite(logits2.grad).all()
 
 
-def test_flow_smooth_loss_fg_bg_balance_emphasizes_small_moving_car() -> None:
-    """EXP002/003 unit test: fg_bg_balance=0.75 keeps strong signal & FG grad share on a 2% moving car."""
+def test_optimize_se3_l2_batched_matches_single_sample_and_backprops() -> None:
+    """Batched [B*K] pure-L2 SE(3) matches per-sample Kabsch+GN and produces finite gradients."""
     torch.manual_seed(19)
-    bg = torch.randn(980, 3) * torch.tensor([15.0, 15.0, 0.1])
-    car = torch.randn(20, 3) * torch.tensor([1.0, 0.6, 0.5]) + torch.tensor([8.0, 2.0, 0.8])
-    pts = torch.cat([bg, car], dim=0)
-    flow = torch.cat([torch.zeros_like(bg), torch.tensor([0.8, 0.0, 0.0]).expand_as(car)], dim=0)
+    pts_list = [torch.randn(180, 3), torch.randn(240, 3)]
+    r_true = so3_exp(torch.tensor([[0.15, -0.1, 0.25], [-0.2, 0.08, 0.12]]))
+    t_true = torch.tensor([[0.7, -0.3, 0.1], [-0.5, 0.6, 0.05]])
+    tgt_list = [
+        apply_se3(r_true[b : b + 1], t_true[b : b + 1], pts_list[b])[0]
+        for b in range(2)
+    ]
+    w_list = [F.softmax(torch.randn(4, p.shape[0]), dim=0).requires_grad_(True) for p in pts_list]
 
-    loss_bal = FlowSmoothLoss(downsample_ratio=1, fg_bg_balance=0.75, slot_entropy_weight=0.0)
-    loss_raw = FlowSmoothLoss(downsample_ratio=1, fg_bg_balance=None, slot_entropy_weight=0.0)
+    rot_b, trans_b = optimize_se3_l2_batched(
+        pts_list, tgt_list, w_list, damping=1e-3, differentiable_gn_step=True
+    )
+    for b in range(2):
+        r_ref, t_ref = optimize_se3_irls(
+            pts_list[b],
+            tgt_list[b],
+            w_list[b].detach(),
+            num_iters=1,
+            huber_delta=0.0,
+            damping=1e-3,
+            differentiable_last_step=False,
+        )
+        assert torch.allclose(rot_b[b], r_ref, atol=1e-4)
+        assert torch.allclose(trans_b[b], t_ref, atol=1e-4)
 
-    # Collapsed 1-slot prediction: fg_bg_balance must penalize merging the 2% moving car much harder
-    bad_logits = torch.full((4, pts.shape[0]), -20.0)
-    bad_logits[0, :] = 20.0
-    bad_logits.requires_grad_(True)
-    l_bal_bad = loss_bal([pts], [F.softmax(bad_logits, dim=0)], [flow])
-    l_raw_bad = loss_raw([pts], [F.softmax(bad_logits.detach(), dim=0)], [flow])
-    # With 2% car (fg weight 83/230=0.361 in raw vs 0.75 in balanced), balanced loss is ~2x stronger
-    assert l_bal_bad.item() > l_raw_bad.item() * 1.8
-    l_bal_bad.backward()
-    assert bad_logits.grad is not None and torch.isfinite(bad_logits.grad).all()
-
-    # Check FG gradient share directly on soft masks (no static-road leakage into dyn_prob)
-    probs_bal = F.softmax(torch.randn(4, pts.shape[0]), dim=0).detach().requires_grad_(True)
-    probs_raw = probs_bal.detach().clone().requires_grad_(True)
-    loss_bal([pts], [probs_bal], [flow]).backward()
-    loss_raw([pts], [probs_raw], [flow]).backward()
-    assert probs_bal.grad is not None and probs_raw.grad is not None
-    fg_share_bal = probs_bal.grad[:, 980:].norm(dim=0).sum() / probs_bal.grad.norm(dim=0).sum().clamp_min(1e-8)
-    fg_share_raw = probs_raw.grad[:, 980:].norm(dim=0).sum() / probs_raw.grad.norm(dim=0).sum().clamp_min(1e-8)
-    assert fg_share_bal.item() > fg_share_raw.item()
-
-    # Pure static scene must remain finite & near-zero (fg_gate smoothly disables fg term)
-    static_logits = torch.randn(4, pts.shape[0], requires_grad=True)
-    l_static = loss_bal([pts], [F.softmax(static_logits, dim=0)], [torch.zeros_like(pts)])
-    assert torch.isfinite(l_static)
-    l_static.backward()
-    assert static_logits.grad is not None and torch.isfinite(static_logits.grad).all()
+    # Verify gradients through differentiable batched GN step are finite
+    loss = sum(
+        (apply_se3(rot_b[b], trans_b[b], pts_list[b]) - tgt_list[b].unsqueeze(0)).pow(2).mean()
+        for b in range(2)
+    )
+    loss.backward()
+    for w in w_list:
+        assert w.grad is not None and torch.isfinite(w.grad).all()
 
 
-def test_flow_smooth_loss_ego_anchor_slot0_prevents_road_hijacking() -> None:
-    """EXP003 unit test: ego_anchor_slot0 penalizes a mixed 50%-road+car slot and rewards clean split."""
+def test_flow_smooth_loss_l2_kabsch_filters_outliers_and_separates_rigid_bodies() -> None:
+    """EXP004 unit test: pure L2 Kabsch cleanly separates rigid motion and ignores >max_flow_norm spikes."""
     torch.manual_seed(23)
-    bg = torch.randn(960, 3) * torch.tensor([15.0, 15.0, 0.1])
+    bg = torch.randn(400, 3) * torch.tensor([15.0, 15.0, 0.5])
     car = torch.randn(40, 3) * torch.tensor([1.0, 0.6, 0.5]) + torch.tensor([8.0, 2.0, 0.8])
     pts = torch.cat([bg, car], dim=0)
     flow = torch.cat([torch.zeros_like(bg), torch.tensor([0.8, 0.0, 0.0]).expand_as(car)], dim=0)
+    # Inject an extreme 12m outlier spike that must be excluded by max_flow_norm=4.0
+    flow[0] = torch.tensor([12.0, 0.0, 0.0])
 
-    loss_fn = FlowSmoothLoss(
-        downsample_ratio=1,
-        fg_bg_balance=0.5,
-        ego_anchor_slot0=True,
-        unused_fg_margin=0.02,
-        slot_entropy_weight=0.0,
-        differentiable_gn_step=True,
-    )
+    for composite in (False, True):
+        loss_fn = FlowSmoothLoss(
+            max_flow_norm=4.0,
+            composite_residual=composite,
+            differentiable_gn_step=True,
+        )
+        clean_logits = torch.full((4, pts.shape[0]), -20.0)
+        clean_logits[0, :400] = 20.0
+        clean_logits[1, 400:] = 20.0
+        l_clean = loss_fn([pts], [F.softmax(clean_logits, dim=0)], [flow])
 
-    # 1. Clean split: BG in slot 0, car in slot 1 -> near-zero loss
-    clean_logits = torch.full((4, pts.shape[0]), -20.0)
-    clean_logits[0, :960] = 20.0
-    clean_logits[1, 960:] = 20.0
-    l_clean = loss_fn([pts], [F.softmax(clean_logits, dim=0)], [flow])
+        merged_logits = torch.full((4, pts.shape[0]), -20.0)
+        merged_logits[0, :] = 20.0
+        l_merged = loss_fn([pts], [F.softmax(merged_logits, dim=0)], [flow])
 
-    # 2. Reward-hacking attempt: slot 1 grabs 50% of BG + entire car (like EXP002 Slot 27!)
-    cheat_logits = torch.full((4, pts.shape[0]), -20.0)
-    cheat_logits[0, :480] = 20.0
-    cheat_logits[1, 480:] = 20.0
-    l_cheat = loss_fn([pts], [F.softmax(cheat_logits, dim=0)], [flow])
+        assert l_clean.item() < 1e-4
+        assert l_merged.item() > 0.04
 
-    # 3. 1-slot BG collapse: all points in slot 0
-    collapse_logits = torch.full((4, pts.shape[0]), -20.0)
-    collapse_logits[0, :] = 20.0
-    l_collapse = loss_fn([pts], [F.softmax(collapse_logits, dim=0)], [flow])
-
-    assert l_clean.item() < 1e-4
-    assert l_cheat.item() > 0.01  # Heavily penalized instead of rewarded!
-    assert l_collapse.item() > 0.02
-
-    # 4. Pure static scene: gradients push all points cleanly to slot 0 (no NaN, finite grad)
-    soft_logits = torch.randn(4, pts.shape[0], requires_grad=True)
-    l_stat = loss_fn([pts], [F.softmax(soft_logits, dim=0)], [torch.zeros_like(pts)])
-    assert torch.isfinite(l_stat)
-    l_stat.backward()
-    assert soft_logits.grad is not None and torch.isfinite(soft_logits.grad).all()
+        soft_logits = torch.randn(4, pts.shape[0], requires_grad=True)
+        l_soft = loss_fn([pts], [F.softmax(soft_logits, dim=0)], [flow])
+        assert torch.isfinite(l_soft)
+        l_soft.backward()
+        assert soft_logits.grad is not None and torch.isfinite(soft_logits.grad).all()

@@ -104,6 +104,7 @@ numpy==2.2.6 ; python_full_version < '3.11'
     #   h5py
     #   matplotlib
     #   pykeops
+    #   pypatchworkpp
     #   scipy
     #   tensorboard
     #   torchmetrics
@@ -114,6 +115,7 @@ numpy==2.4.6 ; python_full_version == '3.11.*'
     #   h5py
     #   matplotlib
     #   pykeops
+    #   pypatchworkpp
     #   scipy
     #   tensorboard
     #   torchmetrics
@@ -124,6 +126,7 @@ numpy==2.5.5 ; python_full_version >= '3.12'
     #   h5py
     #   matplotlib
     #   pykeops
+    #   pypatchworkpp
     #   scipy
     #   tensorboard
     #   torchmetrics
@@ -230,6 +233,8 @@ pykeops==2.3
     # via trajseg
 pyparsing==3.3.3
     # via matplotlib
+pypatchworkpp==1.4.1
+    # via trajseg
 python-dateutil==3.0.0 ; python_full_version < '3.11'
     # via matplotlib
 python-dateutil==4.0.0 ; python_full_version >= '3.11'

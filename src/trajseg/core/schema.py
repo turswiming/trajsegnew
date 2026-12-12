@@ -27,6 +27,8 @@ class DataConfig:
     num_segments: int = MISSING
     point_cloud_range: list[float] = MISSING
     h5_cache_size: int = MISSING
+    remove_ground: bool = MISSING
+    ground_sensor_height: float = MISSING
 
     def validate(self) -> None:
         if len(self.point_cloud_range) != 6:
@@ -40,6 +42,10 @@ class DataConfig:
             raise ValueError(f"data.num_segments must be >= 2, got {self.num_segments}")
         if self.h5_cache_size < 1:
             raise ValueError(f"data.h5_cache_size must be >= 1, got {self.h5_cache_size}")
+        if self.ground_sensor_height <= 0.0:
+            raise ValueError(
+                f"data.ground_sensor_height must be > 0, got {self.ground_sensor_height}"
+            )
 
 
 @dataclass
@@ -86,20 +92,10 @@ class ModelConfig:
 
 @dataclass
 class FlowSmoothConfig:
+    max_flow_norm: float = MISSING
+    composite_residual: bool = MISSING
     downsample_ratio: int = MISSING
-    irls_iters: int = MISSING
-    huber_delta: float = MISSING
     damping: float = MISSING
-    ego_irls_iters: int = MISSING
-    ego_motion_threshold: float = MISSING
-    ego_motion_temperature: float = MISSING
-    background_sample_weight: float = MISSING
-    foreground_boost: float = MISSING
-    fg_bg_balance: float | None = MISSING
-    ego_anchor_slot0: bool = MISSING
-    unused_fg_margin: float = MISSING
-    slot_entropy_weight: float = MISSING
-    min_effective_slots: float = MISSING
     differentiable_gn_step: bool = MISSING
 
 
@@ -133,15 +129,10 @@ class PointSmoothConfig:
 class TrajectoryConfig:
     steps: list[int] = MISSING
     step_decay: float = MISSING
+    max_flow_norm: float = MISSING
+    composite_residual: bool = MISSING
     downsample_ratio: int = MISSING
-    irls_iters: int = MISSING
-    huber_delta: float = MISSING
     damping: float = MISSING
-    ego_irls_iters: int = MISSING
-    ego_motion_threshold: float = MISSING
-    ego_motion_temperature: float = MISSING
-    background_sample_weight: float = MISSING
-    foreground_boost: float = MISSING
     differentiable_gn_step: bool = MISSING
 
 
@@ -170,12 +161,6 @@ class LossConfig:
                     "loss.point_smooth.warmup_start_step must be 0 when flow_smooth_weight == 0 "
                     "and trajectory_weight == 0; otherwise step 0 has zero active loss."
                 )
-        if self.flow_smooth.fg_bg_balance is not None and not (
-            0.0 < self.flow_smooth.fg_bg_balance < 1.0
-        ):
-            raise ValueError(
-                f"loss.flow_smooth.fg_bg_balance must be in (0, 1) or null, got {self.flow_smooth.fg_bg_balance}"
-            )
         self.point_smooth.validate()
 
 

@@ -13,6 +13,7 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
+from trajseg.engine.data.ground import PatchworkGroundFilter
 from trajseg.engine.data.h5_cache import H5HandleCache
 
 DEFAULT_POINT_CLOUD_RANGE = (-51.2, -51.2, -3.0, 51.2, 51.2, 4.2)
@@ -39,10 +40,18 @@ class SegTrainDataset(Dataset):
         max_samples: int | None = None,
         trajectory_steps: Sequence[int] = (),
         h5_cache_size: int = 8,
+        remove_ground: bool = False,
+        ground_sensor_height: float = 1.85,
     ) -> None:
         self.data_dir = str(data_dir)
         self.point_cloud_range = tuple(float(v) for v in point_cloud_range)
         self.trajectory_steps = tuple(int(s) for s in trajectory_steps)
+        self.remove_ground = bool(remove_ground)
+        self._ground_filter = (
+            PatchworkGroundFilter(sensor_height=ground_sensor_height)
+            if self.remove_ground
+            else None
+        )
         self.files = sorted(glob.glob(os.path.join(self.data_dir, "*_trajectories.h5")))
         self.items: list[tuple[str, str]] = []
         self._h5_cache = H5HandleCache(max_open=h5_cache_size)
@@ -109,13 +118,21 @@ class SegTrainDataset(Dataset):
         bbox_mask = _bounding_box_mask(points, self.point_cloud_range)
         points = points[bbox_mask]
         flow = flow[bbox_mask]
+        if multi_flows is not None:
+            multi_flows = multi_flows[:, bbox_mask]
+
+        if self._ground_filter is not None:
+            ng_mask = self._ground_filter.non_ground_mask(points)
+            points = points[ng_mask]
+            flow = flow[ng_mask]
+            if multi_flows is not None:
+                multi_flows = multi_flows[:, ng_mask]
 
         sample: dict[str, torch.Tensor] = {
             "pc": torch.from_numpy(np.ascontiguousarray(points)).float(),
             "flow": torch.from_numpy(np.ascontiguousarray(flow)).float(),
         }
         if multi_flows is not None and multi_flow_valid is not None:
-            multi_flows = multi_flows[:, bbox_mask]
             sample["multi_flows"] = torch.from_numpy(np.ascontiguousarray(multi_flows)).float()
             sample["multi_flow_valid"] = torch.from_numpy(multi_flow_valid)
         return sample
@@ -130,9 +147,17 @@ class SegValDataset(Dataset):
         point_cloud_range: Sequence[float] = DEFAULT_POINT_CLOUD_RANGE,
         max_samples: int | None = None,
         h5_cache_size: int = 8,
+        remove_ground: bool = False,
+        ground_sensor_height: float = 1.85,
     ) -> None:
         self.data_dir = str(data_dir)
         self.point_cloud_range = tuple(float(v) for v in point_cloud_range)
+        self.remove_ground = bool(remove_ground)
+        self._ground_filter = (
+            PatchworkGroundFilter(sensor_height=ground_sensor_height)
+            if self.remove_ground
+            else None
+        )
         self.items: list[tuple[str, str]] = []
         self._h5_cache = H5HandleCache(max_open=h5_cache_size)
 
@@ -176,9 +201,15 @@ class SegValDataset(Dataset):
         instance_label = instance_label[bbox_mask]
         eval_mask = eval_mask[bbox_mask]
 
-        return {
+        sample: dict[str, torch.Tensor] = {
             "pc": torch.from_numpy(np.ascontiguousarray(points)).float(),
             "flow": torch.from_numpy(np.ascontiguousarray(flow)).float(),
             "instance_label": torch.from_numpy(np.ascontiguousarray(instance_label)).long(),
             "eval_mask": torch.from_numpy(np.ascontiguousarray(eval_mask)).bool(),
         }
+        if self._ground_filter is not None:
+            # Keep full raw point cloud for 100% fair OGC evaluation on official eval_mask,
+            # while passing `input_mask` so the model only voxelizes & attends to non-ground points.
+            ng_mask = self._ground_filter.non_ground_mask(points)
+            sample["input_mask"] = torch.from_numpy(np.ascontiguousarray(ng_mask)).bool()
+        return sample

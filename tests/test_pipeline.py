@@ -386,3 +386,30 @@ def test_lightning_synthetic_fit_and_validate() -> None:
     val_metrics = trainer.validate(task, datamodule=datamodule, verbose=False)
     assert len(val_metrics) == 1
     assert torch.isfinite(torch.tensor(val_metrics[0]["val/flow_smooth_loss"]))
+
+
+def test_deltaflow_seg_input_masks_preserves_full_point_eval_alignment() -> None:
+    """Val-time ground masking excludes ground from voxels while preserving full-point eval alignment."""
+    torch.manual_seed(7)
+    model = DeltaFlowSeg(
+        n_slot=6,
+        transformer_embed_dim=32,
+        n_transformer_layer=1,
+        transformer_n_head=4,
+        mask_embed_dim=16,
+        backbone_type="fallback",
+        query_level="voxel",
+    )
+    pts = torch.randn(120, 3) * 5.0
+    in_mask = torch.zeros(120, dtype=torch.bool)
+    in_mask[30:] = True  # First 30 points act as ground-filtered points
+    batch = PointBatch(points=[pts], input_masks=[in_mask])
+
+    pred = model(batch)
+    assert pred.pred_masks[0].shape == (6, 120)
+    assert pred.valid_masks[0].shape == (120,)
+    assert not pred.valid_masks[0][:30].any()
+    assert pred.valid_masks[0][30:].any()
+    # Ground-filtered points should be assigned to the dominant non-ground slot
+    dom_slot = int(pred.voxel_pred_masks[0].mean(dim=1).argmax().item())
+    assert (pred.pred_masks[0][:, :30].argmax(dim=0) == dom_slot).all()
