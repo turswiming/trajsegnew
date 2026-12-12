@@ -8,8 +8,8 @@ from collections.abc import Sequence
 import lightning as L
 from lightning.pytorch.tuner import Tuner
 
-from trajseg.config import load_config, resolve_accelerator
-from trajseg.training import SegmentationDataModule, SegmentationLightningModule
+from trajseg.core import load_config, resolve_accelerator
+from trajseg.engine import build_datamodule, build_task
 
 
 def cli_main(argv: Sequence[str] | None = None) -> None:
@@ -26,21 +26,21 @@ def cli_main(argv: Sequence[str] | None = None) -> None:
     config = load_config(args.config, overrides=args.overrides)
     config.training.lr_scheduler.type = "none"
 
-    L.seed_everything(int(config.seed), workers=True)
-    accelerator = resolve_accelerator(str(config.device))
-    module = SegmentationLightningModule(config)
-    datamodule = SegmentationDataModule(config, use_synthetic=args.synthetic)
+    L.seed_everything(config.seed, workers=True)
+    accelerator = resolve_accelerator(config.device)
+    task = build_task(config)
+    datamodule = build_datamodule(config, use_synthetic=args.synthetic)
 
     trainer = L.Trainer(
         accelerator=accelerator,
         devices=1,
-        precision=str(config.training.precision),
+        precision=config.training.precision,
         logger=False,
         enable_model_summary=False,
     )
     tuner = Tuner(trainer)
     lr_finder = tuner.lr_find(
-        module,
+        task,
         datamodule=datamodule,
         min_lr=args.min_lr,
         max_lr=args.max_lr,

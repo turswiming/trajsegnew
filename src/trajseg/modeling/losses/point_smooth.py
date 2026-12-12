@@ -1,4 +1,4 @@
-"""Spatial point smoothness loss (KNN + Ball Query) with native PyTorch fallback."""
+"""Spatial point smoothness loss (KNN + Ball Query)."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
 
-from trajseg.geometry.ops import ball_query_search, gather_neighbors, knn_search
+from trajseg.math import ball_query_search, gather_neighbors, knn_search
 
 
 class KnnLoss(nn.Module):
@@ -30,11 +30,6 @@ class KnnLoss(nn.Module):
         self.loss_norm = loss_norm
 
     def forward(self, pc: Tensor, mask: Tensor) -> Tensor:
-        """
-        Args:
-            pc: `[B, N, 3]` point coordinates.
-            mask: `[B, N, K]` segmentation probabilities.
-        """
         if pc.shape[1] == 0:
             return mask.sum() * 0.0
 
@@ -43,14 +38,18 @@ class KnnLoss(nn.Module):
         idx = torch.where(euclid_dists > self.radius, self_idx, idx)
         idx = idx.clamp(min=0, max=pc.shape[1] - 1)
 
-        nn_mask = gather_neighbors(mask, idx.detach())  # [B, K_cls, N, k_eff]
-        ref = mask.permute(0, 2, 1).unsqueeze(3)  # [B, K_cls, N, 1]
+        nn_mask = gather_neighbors(mask, idx.detach())
+        ref = mask.permute(0, 2, 1).unsqueeze(3)
 
         if self.cross_entropy:
             target = ref.expand_as(nn_mask).detach().clamp(1e-6, 1.0 - 1e-6)
-            loss = F.binary_cross_entropy(
-                nn_mask.clamp(1e-6, 1.0 - 1e-6), target, reduction="none"
-            ).sum(dim=1).mean(dim=-1)
+            loss = (
+                F.binary_cross_entropy(
+                    nn_mask.clamp(1e-6, 1.0 - 1e-6), target, reduction="none"
+                )
+                .sum(dim=1)
+                .mean(dim=-1)
+            )
         else:
             loss = torch.linalg.vector_norm(ref - nn_mask, ord=self.loss_norm, dim=1).mean(dim=-1)
         return loss.mean()
@@ -79,14 +78,18 @@ class BallQLoss(nn.Module):
         idx = ball_query_search(pc, k=self.k, radius=self.radius)
         idx = idx.clamp(min=0, max=pc.shape[1] - 1)
 
-        nn_mask = gather_neighbors(mask, idx.detach())  # [B, K_cls, N, k_eff]
-        ref = mask.permute(0, 2, 1).unsqueeze(3)  # [B, K_cls, N, 1]
+        nn_mask = gather_neighbors(mask, idx.detach())
+        ref = mask.permute(0, 2, 1).unsqueeze(3)
 
         if self.cross_entropy:
             target = ref.expand_as(nn_mask).detach().clamp(1e-6, 1.0 - 1e-6)
-            loss = F.binary_cross_entropy(
-                nn_mask.clamp(1e-6, 1.0 - 1e-6), target, reduction="none"
-            ).sum(dim=1).mean(dim=-1)
+            loss = (
+                F.binary_cross_entropy(
+                    nn_mask.clamp(1e-6, 1.0 - 1e-6), target, reduction="none"
+                )
+                .sum(dim=1)
+                .mean(dim=-1)
+            )
         else:
             loss = torch.linalg.vector_norm(ref - nn_mask, ord=self.loss_norm, dim=1).mean(dim=-1)
         return loss.mean()
@@ -117,8 +120,8 @@ class PointSmoothLoss(nn.Module):
         for pc, mask in zip(pcs, masks, strict=True):
             if pc.shape[0] == 0:
                 continue
-            pc_b = pc.to(device).unsqueeze(0)  # [1, N, 3]
-            mask_b = mask.to(device).permute(1, 0).unsqueeze(0)  # [1, N, K]
+            pc_b = pc.to(device).unsqueeze(0)
+            mask_b = mask.to(device).permute(1, 0).unsqueeze(0)
             sample_loss = (
                 self.w_knn * self.knn_loss(pc_b, mask_b)
                 + self.w_ball_q * self.ball_q_loss(pc_b, mask_b)

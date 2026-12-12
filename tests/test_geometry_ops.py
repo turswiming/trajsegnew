@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import torch
 
-from trajseg.config import compute_grid_size, load_config
-from trajseg.geometry.ops import (
+from trajseg.core import compute_grid_size, load_config
+from trajseg.math import (
     ball_query_search,
     dynamic_scatter,
     dynamic_voxelize,

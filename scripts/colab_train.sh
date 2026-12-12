@@ -65,7 +65,7 @@ colab ssh -s "${SESSION}" -- bash -lc '
         ;;
     esac
   fi
-  python3 -c "from trajseg.models.minkunet import HAS_SPCONV; print(\"[colab] HAS_SPCONV:\", HAS_SPCONV)"
+  python3 -c "from trajseg.modeling.backbones import HAS_SPCONV; print(\"[colab] HAS_SPCONV:\", HAS_SPCONV)"
 '
 
 echo "[colab] Running trajseg-train $* ..."

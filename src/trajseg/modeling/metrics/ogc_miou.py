@@ -1,4 +1,7 @@
-"""Evaluation metrics for 3D scene flow and instance segmentation (Single Source of Truth)."""
+"""Evaluation metrics for 3D scene flow and OGC-protocol instance segmentation.
+
+Depends ONLY on `trajseg.math` and `trajseg.core` — completely decoupled from training losses.
+"""
 
 from __future__ import annotations
 
@@ -6,9 +9,11 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
+from trajseg.core import PointBatch, SegPrediction
+from trajseg.math import compute_ego_residuals
+
 
 def compute_epe(pred_flow: Tensor, gt_flow: Tensor, mask: Tensor | None = None) -> float:
-    """Compute mean End-Point Error (EPE) in meters."""
     epe = torch.linalg.norm(pred_flow - gt_flow, dim=1)
     if mask is not None:
         epe = epe[mask]
@@ -21,7 +26,6 @@ def compute_acc_strict(
     mask: Tensor | None = None,
     threshold: float = 0.05,
 ) -> float:
-    """Compute percentage of points with EPE < threshold."""
     epe = torch.linalg.norm(pred_flow - gt_flow, dim=1)
     if mask is not None:
         epe = epe[mask]
@@ -34,7 +38,6 @@ def compute_acc_relax(
     mask: Tensor | None = None,
     threshold: float = 0.10,
 ) -> float:
-    """Compute relaxed scene flow accuracy (default threshold = 0.10 m)."""
     return compute_acc_strict(pred_flow, gt_flow, mask=mask, threshold=threshold)
 
 
@@ -43,7 +46,6 @@ def _compute_best_instance_ious(
     gt_mask: Tensor,
     min_points: int = 100,
 ) -> tuple[Tensor, Tensor] | None:
-    """Return `(best_ious [K_valid], gt_binary_valid [K_valid, N])` under the OGC protocol."""
     if pred_mask.ndim != 2 or gt_mask.ndim != 2:
         raise ValueError(f"Expected 2D masks [K, N], got {pred_mask.shape} and {gt_mask.shape}")
 
@@ -53,21 +55,19 @@ def _compute_best_instance_ious(
     pred_mask = pred_mask[:, :n_common]
     gt_mask = gt_mask[:, :n_common]
 
-    # Argmax is invariant to softmax, so this handles both raw logits and probabilities cleanly.
     pred_argmax = torch.argmax(pred_mask, dim=0)
     pred_onehot = F.one_hot(pred_argmax, num_classes=pred_mask.shape[0]).permute(1, 0).float()
     gt_binary = (gt_mask > 0.5).float()
 
-    gt_sizes = gt_binary.sum(dim=1)  # [K_gt]
+    gt_sizes = gt_binary.sum(dim=1)
     valid_gt = gt_sizes >= min_points
     if not torch.any(valid_gt):
         return None
 
     gt_binary = gt_binary[valid_gt]
     gt_sizes = gt_sizes[valid_gt]
-    pred_sizes = pred_onehot.sum(dim=1)  # [K_pred]
+    pred_sizes = pred_onehot.sum(dim=1)
 
-    # Vectorized IoU matrix: [K_gt_valid, K_pred]
     intersections = gt_binary @ pred_onehot.t()
     unions = gt_sizes.unsqueeze(1) + pred_sizes.unsqueeze(0) - intersections
     ious = torch.where(unions > 0, intersections / unions.clamp_min(1e-8), torch.zeros_like(unions))
@@ -94,11 +94,7 @@ def calculate_miou_breakdown(
     motion_threshold: float = 0.05,
     min_points: int = 100,
 ) -> dict[str, float | None]:
-    """Compute overall, moving-instance, and static-instance mIoU under the OGC protocol.
-
-    Each valid GT instance is classified as moving if the median ego-compensated motion
-    magnitude of its points is at least `motion_threshold` (meters/frame).
-    """
+    """Compute overall, moving-instance, and static-instance mIoU under the OGC protocol."""
     res = _compute_best_instance_ious(pred_mask, gt_mask, min_points=min_points)
     if res is None:
         return {"all": None, "moving": None, "static": None}
@@ -124,3 +120,73 @@ def calculate_miou_breakdown(
         "moving": _safe_mean(best_ious[is_moving]),
         "static": _safe_mean(best_ious[~is_moving]),
     }
+
+
+def _to_gt_onehot(instance_label: Tensor) -> Tensor | None:
+    if instance_label.ndim != 1:
+        return instance_label.float()
+    valid_mask = instance_label >= 0
+    if not valid_mask.any():
+        return None
+    unique_labels, remapped = torch.unique(instance_label[valid_mask], return_inverse=True)
+    num_instances = int(unique_labels.shape[0])
+    if num_instances == 0:
+        return None
+    full_remapped = torch.zeros_like(instance_label, dtype=torch.long)
+    full_remapped[valid_mask] = remapped.long()
+    gt_onehot = F.one_hot(full_remapped, num_classes=num_instances).permute(1, 0).float()
+    gt_onehot[:, ~valid_mask] = 0.0
+    return gt_onehot
+
+
+@torch.no_grad()
+def evaluate_batch_miou(
+    pred: SegPrediction,
+    batch: PointBatch,
+    *,
+    motion_threshold: float = 0.05,
+    ego_irls_iters: int = 4,
+    ego_damping: float = 1e-3,
+    ego_downsample: int = 4,
+    min_points: int = 100,
+) -> dict[str, list[float]]:
+    """Evaluate per-sample all / moving / static mIoU across a `PointBatch`."""
+    results: dict[str, list[float]] = {"all": [], "moving": [], "static": []}
+    if batch.instance_labels is None or batch.flows is None:
+        return results
+
+    for i in range(batch.batch_size):
+        pred_mask_i = pred.pred_masks[i]
+        inst_label = batch.instance_labels[i]
+        ego_res = compute_ego_residuals(
+            batch.points[i],
+            batch.flows[i],
+            num_iters=ego_irls_iters,
+            huber_delta=motion_threshold,
+            damping=ego_damping,
+            downsample_ratio=ego_downsample,
+        )
+        if batch.eval_masks is not None:
+            ev = batch.eval_masks[i].bool().view(-1)
+            if ev.shape[0] == pred_mask_i.shape[1] and ev.any():
+                pred_mask_i = pred_mask_i[:, ev]
+                inst_label = inst_label[ev] if inst_label.ndim == 1 else inst_label[:, ev]
+                ego_res = ego_res[ev]
+
+        gt_onehot = _to_gt_onehot(inst_label)
+        if gt_onehot is None:
+            continue
+
+        breakdown = calculate_miou_breakdown(
+            pred_mask_i,
+            gt_onehot,
+            point_motion_mag=ego_res,
+            motion_threshold=motion_threshold,
+            min_points=min_points,
+        )
+        for key in ("all", "moving", "static"):
+            val = breakdown[key]
+            if val is not None:
+                results[key].append(val)
+
+    return results

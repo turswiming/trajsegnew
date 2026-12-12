@@ -1,4 +1,4 @@
-"""Multi-step SE(3) rigid trajectory consistency loss for self-supervised 3D segmentation."""
+"""Multi-step SE(3) rigid trajectory consistency loss."""
 
 from __future__ import annotations
 
@@ -8,17 +8,11 @@ import torch
 import torch.nn as nn
 from torch import Tensor
 
-from trajseg.losses.flow_smooth import FlowSmoothLoss
+from trajseg.modeling.losses.flow_smooth import FlowSmoothLoss
 
 
 class TrajectoryLoss3D(nn.Module):
-    """Multi-step SE(3) rigid-body consistency loss over multi-frame 3D point trajectories.
-
-    Replaces the legacy 2D-inspired `BinaryMaskSTE + per-slot SVD` low-rank penalty
-    (which suffered from affine relaxation, zero-singular-value NaN gradients, and
-    fragmentation shortcuts) with strict 6-DoF SE(3) Huber IRLS alignment evaluated
-    across multiple future horizons `t in steps` with exponential decay `step_decay`.
-    """
+    """Multi-step SE(3) rigid-body consistency loss over multi-frame 3D point trajectories."""
 
     def __init__(
         self,
@@ -37,7 +31,6 @@ class TrajectoryLoss3D(nn.Module):
         super().__init__()
         self.steps = tuple(int(s) for s in steps)
         self.step_decay = float(step_decay)
-        # Entropy regularization is handled once by the primary FlowSmoothLoss.
         self.se3_loss = FlowSmoothLoss(
             downsample_ratio=downsample_ratio,
             irls_iters=irls_iters,
@@ -58,14 +51,6 @@ class TrajectoryLoss3D(nn.Module):
         multi_flows: Sequence[Tensor],
         valid_masks: Sequence[Tensor] | None = None,
     ) -> Tensor:
-        """Evaluate horizon-weighted SE(3) rigid alignment across multi-step displacements.
-
-        Args:
-            point_positions: List of `[N_b, 3]` base-frame point clouds (`step 0`).
-            masks: List of `[K, N_b]` predicted slot probability masks.
-            multi_flows: List of `[S, N_b, 3]` displacements `p(t_s) - p(0)` per sample.
-            valid_masks: Optional list of `[N_b]` boolean in-range voxel masks.
-        """
         if not point_positions or not masks or not multi_flows:
             return torch.tensor(0.0)
 

@@ -9,7 +9,7 @@ import torch
 import torch.nn as nn
 from torch import Tensor
 
-from trajseg.geometry.ops import dynamic_scatter, dynamic_voxelize
+from trajseg.math import dynamic_scatter, dynamic_voxelize
 
 
 class DynamicVoxelizer(nn.Module):
@@ -92,14 +92,6 @@ class DynamicPillarFeatureNet(nn.Module):
         features: Tensor,
         voxel_coords_zyx: Tensor,
     ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-        """Encode point features and scatter into unique voxels.
-
-        Returns:
-            voxel_feats: `[V, C]`
-            unique_coors_zyx: `[V, 3]`
-            point_feats: `[M, C]`
-            point_to_voxel: `[M]` int64 index mapping each point to its row in `voxel_feats`.
-        """
         if features.shape[0] == 0:
             out_ch = self.pfn_layers[-1][0].out_features
             return (
@@ -112,8 +104,7 @@ class DynamicPillarFeatureNet(nn.Module):
         feat_parts = [features]
         if self.with_cluster_center:
             voxel_mean, _, inv = dynamic_scatter(features[:, :3], voxel_coords_zyx, reduce="mean")
-            f_cluster = features[:, :3] - voxel_mean[inv]
-            feat_parts.append(f_cluster)
+            feat_parts.append(features[:, :3] - voxel_mean[inv])
 
         if self.with_voxel_center:
             f_center = features.new_empty((features.shape[0], 3))
@@ -174,7 +165,6 @@ class SparseVoxelNet(nn.Module):
         self,
         voxel_info_list: Sequence[dict[str, Tensor]],
     ) -> tuple[Tensor, Tensor, list[Tensor], list[Tensor], list[int]]:
-        """Encode all samples in a batch into sparse voxel tensors + per-point mappings."""
         voxel_feats_batch: list[Tensor] = []
         coors_batch: list[Tensor] = []
         point_feats_list: list[Tensor] = []
@@ -189,7 +179,6 @@ class SparseVoxelNet(nn.Module):
             batch_col = torch.full(
                 (unique_zyx.shape[0], 1), b_idx, dtype=torch.int32, device=unique_zyx.device
             )
-            # spconv expects [batch, x, y, z] matching spatial_shape [nx, ny, nz]
             coors_bxyz = torch.cat([batch_col, unique_zyx[:, [2, 1, 0]].to(torch.int32)], dim=1)
 
             voxel_feats_batch.append(v_feats)

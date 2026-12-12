@@ -7,8 +7,8 @@ from collections.abc import Sequence
 
 import lightning as L
 
-from trajseg.config import load_config, resolve_accelerator
-from trajseg.training import SegmentationDataModule, SegmentationLightningModule
+from trajseg.core import load_config, resolve_accelerator
+from trajseg.engine import MaskHealthCallback, SegmentationTask, build_datamodule
 
 
 def cli_main(argv: Sequence[str] | None = None) -> None:
@@ -27,17 +27,18 @@ def cli_main(argv: Sequence[str] | None = None) -> None:
     if args.batch_size:
         config.training.val_batch_size = args.batch_size
 
-    accelerator = resolve_accelerator(str(config.device))
-    module = SegmentationLightningModule.load_from_checkpoint(args.checkpoint, config=config)
-    datamodule = SegmentationDataModule(config, use_synthetic=args.synthetic)
+    accelerator = resolve_accelerator(config.device)
+    task = SegmentationTask.load_from_checkpoint(args.checkpoint, config=config)
+    datamodule = build_datamodule(config, use_synthetic=args.synthetic)
 
     trainer = L.Trainer(
         accelerator=accelerator,
         devices=1,
-        precision=str(config.training.precision),
+        precision=config.training.precision,
+        callbacks=[MaskHealthCallback()],
         logger=False,
     )
-    results = trainer.validate(module, datamodule=datamodule)
+    results = trainer.validate(task, datamodule=datamodule)
     print(results)
 
 

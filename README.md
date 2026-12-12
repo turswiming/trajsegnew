@@ -40,29 +40,33 @@ uv run trajseg-train --config configs/default.yaml \
    colab stop -s trajseg
    ```
 
-## Package Layout
+## Package Layout (Strict 5-Layer Unidirectional Architecture)
 
 ```text
 trajsegnew/
-├── configs/default.yaml          # Single Source of Truth configuration
-├── scripts/colab_train.sh        # One-command Google Colab GPU launcher
+├── configs/default.yaml              # Strict SSOT configuration (typed ExperimentConfig)
+├── notebooks/                        # Interactive SE(3) & TrajectoryLoss3D teaching guide
+├── scripts/colab_train.sh            # One-command Google Colab GPU launcher (auto spconv)
 ├── src/trajseg/
-│   ├── config.py                 # Config loader & voxel grid derivation
-│   ├── datasets/av2_seg.py       # AV2 H5 datasets + synthetic rigid-scene dataset
-│   ├── geometry/
-│   │   ├── ops.py                # Native PyTorch dynamic voxelization, scatter, KNN, ball query
-│   │   └── se3.py                # SE(3) Lie algebra/group, batched Kabsch & IRLS Gauss-Newton
-│   ├── losses/
-│   │   ├── flow_smooth.py        # SE(3) rigid-manifold flow smoothness & anti-collapse loss
-│   │   ├── point_smooth.py       # KNN + BallQuery spatial smoothness loss
-│   │   └── trajectory.py         # Low-rank 3D trajectory SVD loss
-│   ├── models/
-│   │   ├── voxel_encoder.py      # Pure-PyTorch DynamicVoxelizer + DynamicPillarFeatureNet
-│   │   ├── minkunet.py           # spconv MinkUNet + pure-PyTorch fallback backbone
-│   │   ├── maskformer.py         # Padding-masked 3D Transformer decoder head
-│   │   └── deltaflow_seg.py      # Full DeltaFlowSeg model
-│   ├── training/module.py        # PyTorch LightningModule & DataModule
-│   ├── utils/                    # Shared metrics, batch packing, logging, I/O
-│   └── cli/                      # `trajseg-{train,eval,find-lr,analyze,viz}`
-└── tests/                        # Unit & end-to-end stability tests
+│   ├── math/                         # Layer 1: Pure math (zero config/domain/Lightning)
+│   │   ├── se3.py                    #   SE(3) Lie algebra/group, Kabsch & damped IRLS GN
+│   │   ├── ego_motion.py             #   Shared SE(3) ego-motion estimator
+│   │   ├── voxelization.py           #   Pure-PyTorch dynamic voxelization & scatter
+│   │   └── neighborhood.py           #   KNN & Ball Query spatial graph ops
+│   ├── core/                         # Layer 2: Immutable types & typed config schema
+│   │   ├── types.py                  #   PointBatch, SegPrediction, LossOutput
+│   │   └── schema.py                 #   Dataclass ExperimentConfig + strict validation
+│   ├── modeling/                     # Layer 3: Pure PyTorch models, losses & metrics
+│   │   ├── backbones/                #   SparseVoxelNet, spconv MinkUNet, FallbackMLP
+│   │   ├── heads/                    #   Padding-masked 3D MaskFormerHead
+│   │   ├── segmentor.py              #   DeltaFlowSeg (PointBatch -> SegPrediction)
+│   │   ├── losses/                   #   FlowSmoothLoss, PointSmoothLoss, TrajectoryLoss3D, LossComposer
+│   │   └── metrics/                  #   OGC all/moving/static mIoU (decoupled from losses)
+│   ├── engine/                       # Layer 4: Lightning orchestration, data, callbacks, DI
+│   │   ├── data/                     #   AV2 H5 datasets, H5HandleCache, FileGroupedShuffleSampler, DataModule
+│   │   ├── callbacks.py              #   Zero-sync PerfMonitorCallback & MaskHealthCallback
+│   │   ├── lightning_task.py         #   Minimal SegmentationTask(LightningModule)
+│   │   └── factory.py                #   Single dependency-injection assembly entry point
+│   └── cli/                          # Layer 5: Thin CLI shells (`trajseg-{train,eval,find-lr,analyze,viz}`)
+└── tests/                            # Layer-boundary AST guard, math, SE(3), and pipeline tests
 ```

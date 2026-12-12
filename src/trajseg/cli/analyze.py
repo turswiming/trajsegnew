@@ -8,8 +8,8 @@ from collections.abc import Sequence
 
 import numpy as np
 
-from trajseg.config import load_config
-from trajseg.datasets import SegValDataset, SyntheticRigidSceneDataset
+from trajseg.core import load_config
+from trajseg.engine import SegValDataset, SyntheticRigidSceneDataset
 
 
 def cli_main(argv: Sequence[str] | None = None) -> None:
@@ -27,7 +27,7 @@ def cli_main(argv: Sequence[str] | None = None) -> None:
         data_dir = args.data_dir or config.data.val_dir
         dataset = SegValDataset(
             data_dir=data_dir,
-            point_cloud_range=list(config.data.point_cloud_range),
+            point_cloud_range=config.data.point_cloud_range,
             split_quadrants=False,
         )
 

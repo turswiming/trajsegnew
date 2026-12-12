@@ -1,26 +1,101 @@
-"""End-to-end model, loss, config SSOT, and Lightning pipeline verification tests."""
+"""End-to-end architecture boundary, config SSOT, model, loss, and Lightning pipeline tests."""
 
 from __future__ import annotations
+
+import ast
+from pathlib import Path
 
 import lightning as L
 import pytest
 import torch
 from omegaconf.errors import ConfigKeyError
 
-from trajseg.config import load_config
-from trajseg.datasets import FileGroupedShuffleSampler
-from trajseg.losses import PointSmoothLoss, TrajectoryLoss3D
-from trajseg.models import DeltaFlowSeg, build_voxel_backbone
-from trajseg.training import SegmentationDataModule, SegmentationLightningModule
-from trajseg.utils import calculate_miou, calculate_miou_breakdown, prepare_point_dict
+from trajseg.core import PointBatch, load_config
+from trajseg.engine import (
+    FileGroupedShuffleSampler,
+    MaskHealthCallback,
+    PerfMonitorCallback,
+    build_datamodule,
+    build_task,
+)
+from trajseg.modeling import (
+    DeltaFlowSeg,
+    PointSmoothLoss,
+    TrajectoryLoss3D,
+    build_voxel_backbone,
+    calculate_miou,
+    calculate_miou_breakdown,
+)
 
 
-def test_config_strict_ssot_and_no_auto_backbone() -> None:
+def _imported_roots(py_file: Path) -> set[str]:
+    tree = ast.parse(py_file.read_text(encoding="utf-8"))
+    roots: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                roots.add(alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            roots.add(node.module)
+    return roots
+
+
+def test_unidirectional_layer_dependency_boundaries() -> None:
+    """Enforce strict 5-layer architecture: lower layers never import upper layers."""
+    src_root = Path(__file__).resolve().parents[1] / "src" / "trajseg"
+
+    rules: dict[str, tuple[str, ...]] = {
+        "math": (
+            "trajseg.core",
+            "trajseg.modeling",
+            "trajseg.engine",
+            "trajseg.cli",
+            "lightning",
+            "omegaconf",
+            "h5py",
+        ),
+        "core": (
+            "trajseg.modeling",
+            "trajseg.engine",
+            "trajseg.cli",
+            "lightning",
+            "h5py",
+        ),
+        "modeling": (
+            "trajseg.engine",
+            "trajseg.cli",
+            "lightning",
+            "omegaconf",
+            "h5py",
+        ),
+        "modeling/metrics": (
+            "trajseg.modeling.losses",
+        ),
+    }
+
+    for subdir, forbidden_prefixes in rules.items():
+        for py_file in (src_root / subdir).rglob("*.py"):
+            imports = _imported_roots(py_file)
+            for imp in imports:
+                for forbidden in forbidden_prefixes:
+                    assert not (imp == forbidden or imp.startswith(forbidden + ".")), (
+                        f"Layer violation: {py_file.relative_to(src_root)} imports '{imp}' "
+                        f"(forbidden prefix '{forbidden}')"
+                    )
+
+
+def test_config_strict_ssot_and_typed_validation() -> None:
     with pytest.raises(ConfigKeyError):
         load_config(overrides=["loss.flow_smooth.nonexistent_key=123"])
 
     with pytest.raises(ValueError, match="Unknown model.backbone"):
+        load_config(overrides=["model.backbone=auto"])
+
+    with pytest.raises(ValueError, match="Unknown model.backbone"):
         build_voxel_backbone((16, 16), (1,), backbone_type="auto")
+
+    with pytest.raises(ValueError, match="divisible by transformer_n_head"):
+        load_config(overrides=["model.transformer_embed_dim=30", "model.transformer_n_head=8"])
 
 
 def test_file_grouped_shuffle_sampler_covers_all_indices() -> None:
@@ -50,25 +125,21 @@ def test_deltaflow_seg_padding_mask_isolation_and_grad() -> None:
     pc_small = torch.randn(40, 3) * 3.0
     pc_large = torch.randn(200, 3) * 5.0
 
-    # Run pc_small alone vs batched alongside pc_large (160 zero-padded tokens)
-    out_alone = model(prepare_point_dict([pc_small], device="cpu"))
-    out_batched = model(prepare_point_dict([pc_small, pc_large], device="cpu"))
+    out_alone = model(PointBatch(points=[pc_small]))
+    out_batched = model(PointBatch(points=[pc_small, pc_large]))
 
-    logits_alone = out_alone["mask_logits"]
-    logits_batched_small = out_batched["mask_logits"][:, out_batched["upsampled_batch"] == 0]
-    assert torch.allclose(logits_alone, logits_batched_small, atol=1e-4)
+    assert torch.allclose(out_alone.mask_logits[0], out_batched.mask_logits[0], atol=1e-4)
 
-    # Verify clean gradients on training mode
     model.train()
-    out = model(prepare_point_dict([pc_small, pc_large], device="cpu"))
-    loss = out["pred_masks"].pow(2).mean()
+    out = model(PointBatch(points=[pc_small, pc_large]))
+    loss = sum(m.pow(2).mean() for m in out.pred_masks)
     loss.backward()
     for name, param in model.named_parameters():
         if param.requires_grad and param.grad is not None:
             assert torch.isfinite(param.grad).all(), f"Non-finite grad in {name}"
 
 
-def test_auxiliary_losses_and_miou() -> None:
+def test_auxiliary_losses_and_miou_breakdown() -> None:
     torch.manual_seed(0)
     pc = torch.randn(64, 3) * 2.0
     masks = torch.softmax(torch.randn(4, 64), dim=0).requires_grad_(True)
@@ -115,8 +186,8 @@ def test_lightning_synthetic_fit_and_validate() -> None:
             "loss.flow_smooth.downsample_ratio=2",
         ]
     )
-    module = SegmentationLightningModule(cfg)
-    datamodule = SegmentationDataModule(cfg, use_synthetic=True)
+    task = build_task(cfg)
+    datamodule = build_datamodule(cfg, use_synthetic=True)
 
     trainer = L.Trainer(
         max_epochs=1,
@@ -125,11 +196,12 @@ def test_lightning_synthetic_fit_and_validate() -> None:
         accelerator="cpu",
         devices=1,
         precision="32-true",
+        callbacks=[PerfMonitorCallback(), MaskHealthCallback()],
         logger=False,
         enable_checkpointing=False,
         enable_progress_bar=False,
     )
-    trainer.fit(module, datamodule=datamodule)
-    val_metrics = trainer.validate(module, datamodule=datamodule, verbose=False)
+    trainer.fit(task, datamodule=datamodule)
+    val_metrics = trainer.validate(task, datamodule=datamodule, verbose=False)
     assert len(val_metrics) == 1
     assert torch.isfinite(torch.tensor(val_metrics[0]["val/flow_smooth_loss"]))

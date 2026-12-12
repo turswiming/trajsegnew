@@ -5,14 +5,14 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
-from trajseg.geometry.se3 import (
+from trajseg.math import (
     apply_se3,
     optimize_se3_irls,
     se3_exp,
     so3_exp,
     weighted_kabsch_se3,
 )
-from trajseg.losses.flow_smooth import FlowSmoothLoss
+from trajseg.modeling import FlowSmoothLoss
 
 
 def test_so3_and_se3_exp_orthogonality_and_small_angles() -> None:

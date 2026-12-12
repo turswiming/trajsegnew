@@ -13,8 +13,8 @@ import torch
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
-from trajseg.config import load_config  # noqa: E402
-from trajseg.datasets import SegValDataset, SyntheticRigidSceneDataset  # noqa: E402
+from trajseg.core import load_config  # noqa: E402
+from trajseg.engine import SegValDataset, SyntheticRigidSceneDataset  # noqa: E402
 
 
 def save_bev_plot(
@@ -76,7 +76,7 @@ def cli_main(argv: Sequence[str] | None = None) -> None:
     else:
         dataset = SegValDataset(
             data_dir=args.data_dir or config.data.val_dir,
-            point_cloud_range=list(config.data.point_cloud_range),
+            point_cloud_range=config.data.point_cloud_range,
             split_quadrants=False,
             max_samples=args.num_samples,
         )

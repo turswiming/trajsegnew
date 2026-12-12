@@ -8,22 +8,14 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import lightning as L
-import torch
-from lightning.pytorch.callbacks import LearningRateMonitor, ModelCheckpoint
-from lightning.pytorch.loggers import TensorBoardLogger
-from omegaconf import DictConfig, OmegaConf
 
-from trajseg.config import load_config, resolve_accelerator
-from trajseg.training import SegmentationDataModule, SegmentationLightningModule
-from trajseg.utils import setup_logger
+from trajseg.core import ExperimentConfig, load_config
+from trajseg.engine import build_datamodule, build_task, build_trainer, setup_logger
 
 
-def run_training(config: DictConfig, use_synthetic: bool = False) -> Path:
-    """Execute full PyTorch Lightning training and return path to best checkpoint."""
-    L.seed_everything(int(config.seed), workers=True)
-    accelerator = resolve_accelerator(str(config.device))
-    if accelerator == "gpu":
-        torch.set_float32_matmul_precision("high")
+def run_training(config: ExperimentConfig, use_synthetic: bool = False) -> Path:
+    """Execute PyTorch Lightning training and return path to the best checkpoint."""
+    L.seed_everything(config.seed, workers=True)
 
     tz_utc8 = timezone(timedelta(hours=8))
     timestamp = datetime.now(tz_utc8).strftime("%Y%m%d_%H%M%S")
@@ -35,53 +27,21 @@ def run_training(config: DictConfig, use_synthetic: bool = False) -> Path:
 
     logger = setup_logger(log_dir, name="train")
     logger.info("Starting trajseg training (timestamp=%s)", timestamp)
-    logger.info("Resolved config:\n%s", OmegaConf.to_yaml(config))
+    logger.info("Resolved config:\n%s", config.to_yaml())
 
-    module = SegmentationLightningModule(config)
-    datamodule = SegmentationDataModule(config, use_synthetic=use_synthetic)
-
-    tb_logger = TensorBoardLogger(save_dir=str(log_dir), name="lightning_logs")
-    checkpoint_loss_cb = ModelCheckpoint(
-        dirpath=str(ckpt_dir),
-        filename="best-loss-epoch{epoch:02d}-step{step}",
-        monitor="val/flow_smooth_loss",
-        mode="min",
-        save_top_k=2,
-        save_last=True,
-        auto_insert_metric_name=False,
-    )
-    checkpoint_miou_cb = ModelCheckpoint(
-        dirpath=str(ckpt_dir),
-        filename="best-miou-epoch{epoch:02d}-step{step}",
-        monitor="val/miou",
-        mode="max",
-        save_top_k=2,
-        save_last=False,
-        auto_insert_metric_name=False,
-    )
-    lr_monitor = LearningRateMonitor(logging_interval="step")
-
-    trainer = L.Trainer(
-        max_epochs=int(config.training.num_epochs),
-        accelerator=accelerator,
-        devices=1,
-        precision=str(config.training.precision),
-        logger=tb_logger,
-        callbacks=[checkpoint_loss_cb, checkpoint_miou_cb, lr_monitor],
-        gradient_clip_val=float(config.training.gradient_clip_val),
-        accumulate_grad_batches=int(config.training.gradient_accumulation_steps),
-        val_check_interval=config.training.val_check_interval,
-        limit_val_batches=int(config.training.val_max_batches),
-        log_every_n_steps=10,
+    task = build_task(config)
+    datamodule = build_datamodule(config, use_synthetic=use_synthetic)
+    trainer, ckpt_loss_cb, ckpt_miou_cb = build_trainer(
+        config, log_dir=log_dir, ckpt_dir=ckpt_dir
     )
 
     resume_ckpt = config.training.resume_checkpoint
     if resume_ckpt is not None and str(resume_ckpt) != "null":
-        trainer.fit(module, datamodule=datamodule, ckpt_path=str(resume_ckpt))
+        trainer.fit(task, datamodule=datamodule, ckpt_path=str(resume_ckpt))
     else:
-        trainer.fit(module, datamodule=datamodule)
+        trainer.fit(task, datamodule=datamodule)
 
-    best_path = checkpoint_miou_cb.best_model_path or checkpoint_loss_cb.best_model_path
+    best_path = ckpt_miou_cb.best_model_path or ckpt_loss_cb.best_model_path
     logger.info("Training completed. Best checkpoint: %s", best_path)
     return Path(best_path) if best_path else ckpt_dir
 
