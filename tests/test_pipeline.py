@@ -160,6 +160,33 @@ def test_deltaflow_seg_padding_mask_isolation_and_grad(query_level: str) -> None
     assert torch.isfinite(out_solo.pred_masks[0]).all()
 
 
+def test_deltaflow_seg_signed_mask_embed_dim_projection() -> None:
+    """EXP002 unit test: mask_embed_dim=64 adds signed projection head and trains with finite grads."""
+    torch.manual_seed(5)
+    model = DeltaFlowSeg(
+        n_slot=8,
+        planes=(16, 16),
+        num_layer=(1,),
+        transformer_embed_dim=32,
+        n_transformer_layer=1,
+        transformer_n_head=4,
+        mask_embed_dim=64,
+        backbone_type="fallback",
+        input_pos_enc=True,
+        query_level="voxel",
+    )
+    assert model.mask_feat_proj is not None
+    pc = torch.randn(100, 3) * 4.0
+    out = model(PointBatch(points=[pc]))
+    assert out.pred_masks[0].shape == (8, 100)
+    assert out.voxel_pred_masks[0].dtype == torch.float32
+    loss = out.voxel_pred_masks[0].pow(2).mean()
+    loss.backward()
+    for name, p in model.named_parameters():
+        if p.requires_grad and p.grad is not None:
+            assert torch.isfinite(p.grad).all(), f"Non-finite grad in {name}"
+
+
 def test_auxiliary_losses_and_miou_breakdown() -> None:
     torch.manual_seed(0)
     pc = torch.randn(64, 3) * 2.0

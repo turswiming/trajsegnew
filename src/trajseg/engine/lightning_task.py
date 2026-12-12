@@ -50,6 +50,7 @@ class SegmentationTask(L.LightningModule):
             transformer_n_head=m.transformer_n_head,
             input_pos_enc=m.input_pos_enc,
             mask_temperature=m.mask_temperature,
+            mask_embed_dim=m.mask_embed_dim,
             backbone_type=m.backbone,
             query_level=m.query_level,
         )

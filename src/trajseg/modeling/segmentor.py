@@ -51,6 +51,7 @@ class DeltaFlowSeg(nn.Module):
         transformer_n_head: int = 8,
         input_pos_enc: bool = True,
         mask_temperature: float = 0.07,
+        mask_embed_dim: int | None = None,
         backbone_type: str = "spconv",
         query_level: str = "voxel",
     ) -> None:
@@ -78,6 +79,7 @@ class DeltaFlowSeg(nn.Module):
 
         mask_feat_dim = voxel_output_ch if query_level == "voxel" else self.combined_feature_dim
         self.mask_feat_dim = mask_feat_dim
+        self.mask_embed_dim = int(mask_embed_dim) if mask_embed_dim is not None else mask_feat_dim
         self.mf_head = MaskFormerHead(
             n_slot=n_slot,
             input_dim=mask_feat_dim,
@@ -88,11 +90,23 @@ class DeltaFlowSeg(nn.Module):
             input_pos_enc=input_pos_enc,
         )
 
+        # Optional 2-layer signed projection (NO final ReLU) so voxel/point mask features
+        # span the full signed hypersphere S^{D-1} instead of MinkUNet's post-ReLU positive cone.
+        self.mask_feat_proj: nn.Module | None = (
+            nn.Sequential(
+                nn.Linear(mask_feat_dim, self.mask_embed_dim),
+                nn.ReLU(inplace=True),
+                nn.Linear(self.mask_embed_dim, self.mask_embed_dim),
+            )
+            if mask_embed_dim is not None
+            else None
+        )
+
         self.object_mlp = nn.Sequential(
             nn.Conv1d(transformer_embed_dim, transformer_embed_dim, kernel_size=1),
             nn.GroupNorm(num_groups=4, num_channels=transformer_embed_dim),
             nn.ReLU(inplace=True),
-            nn.Conv1d(transformer_embed_dim, mask_feat_dim, kernel_size=1),
+            nn.Conv1d(transformer_embed_dim, self.mask_embed_dim, kernel_size=1),
         )
 
     def _decode_slots(
@@ -240,11 +254,16 @@ class DeltaFlowSeg(nn.Module):
                 p2v = point_to_voxel_list[b]
                 valid_idx = valid_point_idxes_list[b]
 
-                slot_norm = F.normalize(slot_proj_f32[b], dim=0, eps=1e-6)  # [C_mask, K]
+                slot_norm = F.normalize(slot_proj_f32[b], dim=0, eps=1e-6)  # [D_embed, K]
                 if self.query_level == "voxel":
                     v_feats = voxel_feats_per_sample[b]
                     if v_feats.shape[0] > 0:
-                        v_norm = F.normalize(v_feats.float(), dim=1, eps=1e-6)
+                        v_embed = (
+                            self.mask_feat_proj(v_feats.float())
+                            if self.mask_feat_proj is not None
+                            else v_feats.float()
+                        )
+                        v_norm = F.normalize(v_embed, dim=1, eps=1e-6)
                         v_logits = (
                             torch.einsum("ck,vc->kv", slot_norm, v_norm) / self.mask_temperature
                         )
@@ -258,7 +277,12 @@ class DeltaFlowSeg(nn.Module):
                 else:
                     comb_b = point_features_list[b]
                     if comb_b.shape[0] > 0:
-                        f_norm = F.normalize(comb_b.float(), dim=1, eps=1e-6)
+                        p_embed = (
+                            self.mask_feat_proj(comb_b.float())
+                            if self.mask_feat_proj is not None
+                            else comb_b.float()
+                        )
+                        f_norm = F.normalize(p_embed, dim=1, eps=1e-6)
                         p_logits = (
                             torch.einsum("ck,nc->kn", slot_norm, f_norm) / self.mask_temperature
                         )

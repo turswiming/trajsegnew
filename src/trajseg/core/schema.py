@@ -55,6 +55,7 @@ class ModelConfig:
     transformer_n_head: int = MISSING
     input_pos_enc: bool = MISSING
     mask_temperature: float = MISSING
+    mask_embed_dim: int | None = MISSING
 
     def validate(self) -> None:
         if self.type != "deltaflow_seg":
@@ -79,6 +80,8 @@ class ModelConfig:
             )
         if self.mask_temperature <= 0:
             raise ValueError(f"model.mask_temperature must be > 0, got {self.mask_temperature}")
+        if self.mask_embed_dim is not None and self.mask_embed_dim < 4:
+            raise ValueError(f"model.mask_embed_dim must be >= 4, got {self.mask_embed_dim}")
 
 
 @dataclass
@@ -92,6 +95,7 @@ class FlowSmoothConfig:
     ego_motion_temperature: float = MISSING
     background_sample_weight: float = MISSING
     foreground_boost: float = MISSING
+    fg_bg_balance: float | None = MISSING
     slot_entropy_weight: float = MISSING
     min_effective_slots: float = MISSING
     differentiable_gn_step: bool = MISSING
@@ -164,6 +168,12 @@ class LossConfig:
                     "loss.point_smooth.warmup_start_step must be 0 when flow_smooth_weight == 0 "
                     "and trajectory_weight == 0; otherwise step 0 has zero active loss."
                 )
+        if self.flow_smooth.fg_bg_balance is not None and not (
+            0.0 < self.flow_smooth.fg_bg_balance < 1.0
+        ):
+            raise ValueError(
+                f"loss.flow_smooth.fg_bg_balance must be in (0, 1) or null, got {self.flow_smooth.fg_bg_balance}"
+            )
         self.point_smooth.validate()
 
 

@@ -26,6 +26,7 @@ model:
   transformer_n_head: 8
   input_pos_enc: true
   mask_temperature: 0.07
+  mask_embed_dim: null  # null = direct backbone dim (EXP001); int (e.g. 64) = 2-layer signed mask projection MLP (EXP002)
 
 training:
   batch_size: 8
@@ -64,6 +65,7 @@ loss:
     ego_motion_temperature: 0.02
     background_sample_weight: 0.15
     foreground_boost: 4.0
+    fg_bg_balance: null  # null = point-weighted mean (EXP001); float in (0,1) e.g. 0.75 = alpha*L_fg + (1-alpha)*L_bg (EXP003)
     slot_entropy_weight: 0.02
     min_effective_slots: 2.0
     differentiable_gn_step: false

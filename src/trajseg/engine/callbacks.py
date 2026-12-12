@@ -89,10 +89,11 @@ class MaskHealthCallback(L.Callback):
     """Logs async GPU-tensor slot collapse & point coverage diagnostics without `.item()` syncs."""
 
     @staticmethod
-    def _compute_stats(pred: SegPrediction) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    def _compute_stats(pred: SegPrediction) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
         device = pred.pred_masks[0].device if pred.pred_masks else torch.device("cpu")
         zero = torch.tensor(0.0, device=device)
         ent_vals: list[Tensor] = []
+        slot_count_vals: list[Tensor] = []
         max_share_vals: list[Tensor] = []
         conf_vals: list[Tensor] = []
         valid_ratios: list[Tensor] = []
@@ -105,16 +106,20 @@ class MaskHealthCallback(L.Callback):
                     marginal = marginal / marginal.sum().clamp_min(1e-8)
                     ent = -(marginal * torch.log(marginal.clamp_min(1e-8))).sum()
                     ent_vals.append(torch.exp(ent))
+                    argmax_ids = probs.argmax(dim=0)
+                    slot_counts = torch.bincount(argmax_ids, minlength=probs.shape[0])
+                    slot_count_vals.append((slot_counts >= 100).float().sum())
                     max_share_vals.append(marginal.max())
                     conf_vals.append(probs.max(dim=0).values.mean())
                 if valid.numel() > 0:
                     valid_ratios.append(valid.float().mean())
 
         active = torch.stack(ent_vals).mean() if ent_vals else zero
+        slot_cnt = torch.stack(slot_count_vals).mean() if slot_count_vals else zero
         max_share = torch.stack(max_share_vals).mean() if max_share_vals else zero
         conf = torch.stack(conf_vals).mean() if conf_vals else zero
         valid_ratio = torch.stack(valid_ratios).mean() if valid_ratios else zero
-        return active, max_share, conf, valid_ratio
+        return active, slot_cnt, max_share, conf, valid_ratio
 
     def on_train_batch_end(
         self,
@@ -130,7 +135,7 @@ class MaskHealthCallback(L.Callback):
             return
         pl_module._last_train_pred = None  # release tensor references immediately
         bsz = pred.batch_size
-        active, max_share, conf, valid_ratio = self._compute_stats(pred)
+        active, slot_cnt, max_share, conf, valid_ratio = self._compute_stats(pred)
         if isinstance(batch, PointBatch):
             pl_module.log(
                 "data/points_per_batch",
@@ -150,6 +155,9 @@ class MaskHealthCallback(L.Callback):
         pl_module.log(
             "train/active_slots", active, on_step=True, on_epoch=True, prog_bar=True, batch_size=bsz
         )
+        pl_module.log(
+            "train/active_slot_count", slot_cnt, on_step=True, on_epoch=True, batch_size=bsz
+        )
         pl_module.log("train/max_slot_share", max_share, on_step=True, on_epoch=True, batch_size=bsz)
         pl_module.log("train/mask_confidence", conf, on_step=True, on_epoch=True, batch_size=bsz)
 
@@ -168,7 +176,8 @@ class MaskHealthCallback(L.Callback):
             return
         pl_module._last_val_pred = None
         bsz = pred.batch_size
-        active, max_share, conf, _ = self._compute_stats(pred)
+        active, slot_cnt, max_share, conf, _ = self._compute_stats(pred)
         pl_module.log("val/active_slots", active, on_step=False, on_epoch=True, batch_size=bsz)
+        pl_module.log("val/active_slot_count", slot_cnt, on_step=False, on_epoch=True, batch_size=bsz)
         pl_module.log("val/max_slot_share", max_share, on_step=False, on_epoch=True, batch_size=bsz)
         pl_module.log("val/mask_confidence", conf, on_step=False, on_epoch=True, batch_size=bsz)

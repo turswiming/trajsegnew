@@ -206,3 +206,32 @@ def test_flow_smooth_loss_filters_nonfinite_flows() -> None:
     assert torch.isfinite(loss2)
     loss2.backward()
     assert logits2.grad is not None and torch.isfinite(logits2.grad).all()
+
+
+def test_flow_smooth_loss_fg_bg_balance_emphasizes_small_moving_car() -> None:
+    """EXP003 unit test: fg_bg_balance=0.75 keeps strong signal on a 4% moving car vs 96% static bg."""
+    torch.manual_seed(19)
+    bg = torch.randn(480, 3) * torch.tensor([15.0, 15.0, 0.1])
+    car = torch.randn(20, 3) * torch.tensor([1.0, 0.6, 0.5]) + torch.tensor([8.0, 2.0, 0.8])
+    pts = torch.cat([bg, car], dim=0)
+    flow = torch.cat([torch.zeros_like(bg), torch.tensor([0.8, 0.0, 0.0]).expand_as(car)], dim=0)
+
+    loss_bal = FlowSmoothLoss(downsample_ratio=1, fg_bg_balance=0.75, slot_entropy_weight=0.0)
+    loss_raw = FlowSmoothLoss(downsample_ratio=1, fg_bg_balance=None, slot_entropy_weight=0.0)
+
+    # Collapsed 1-slot prediction: fg_bg_balance must penalize merging the 4% moving car much harder
+    bad_logits = torch.full((4, pts.shape[0]), -20.0)
+    bad_logits[0, :] = 20.0
+    bad_logits.requires_grad_(True)
+    l_bal_bad = loss_bal([pts], [F.softmax(bad_logits, dim=0)], [flow])
+    l_raw_bad = loss_raw([pts], [F.softmax(bad_logits.detach(), dim=0)], [flow])
+    assert l_bal_bad.item() > l_raw_bad.item() * 3.0
+    l_bal_bad.backward()
+    assert bad_logits.grad is not None and torch.isfinite(bad_logits.grad).all()
+
+    # Pure static scene must remain finite & near-zero (fg_gate smoothly disables fg term)
+    static_logits = torch.randn(4, pts.shape[0], requires_grad=True)
+    l_static = loss_bal([pts], [F.softmax(static_logits, dim=0)], [torch.zeros_like(pts)])
+    assert torch.isfinite(l_static)
+    l_static.backward()
+    assert static_logits.grad is not None and torch.isfinite(static_logits.grad).all()

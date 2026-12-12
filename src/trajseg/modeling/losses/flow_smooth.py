@@ -31,6 +31,7 @@ class FlowSmoothLoss(nn.Module):
         ego_motion_temperature: float = 0.02,
         background_sample_weight: float = 0.15,
         foreground_boost: float = 4.0,
+        fg_bg_balance: float | None = None,
         slot_entropy_weight: float = 0.02,
         min_effective_slots: float = 2.0,
         differentiable_gn_step: bool = False,
@@ -45,16 +46,18 @@ class FlowSmoothLoss(nn.Module):
         self.ego_motion_temperature = float(ego_motion_temperature)
         self.background_sample_weight = float(background_sample_weight)
         self.foreground_boost = float(foreground_boost)
+        self.fg_bg_balance = float(fg_bg_balance) if fg_bg_balance is not None else None
         self.slot_entropy_weight = float(slot_entropy_weight)
         self.min_effective_slots = float(min_effective_slots)
         self.differentiable_gn_step = bool(differentiable_gn_step)
 
-    def _compute_point_importance(
+    def _compute_motion_weights(
         self,
         pts: Tensor,
         flow: Tensor,
         valid_mask: Tensor | None = None,
-    ) -> Tensor:
+    ) -> tuple[Tensor, Tensor]:
+        """Return `(point_importance, dyn_prob)` both zeroed on invalid/non-finite points."""
         ego_residual = compute_ego_residuals(
             pts,
             flow,
@@ -69,8 +72,10 @@ class FlowSmoothLoss(nn.Module):
         )
         importance = self.background_sample_weight + self.foreground_boost * dyn_prob
         if valid_mask is not None:
-            importance = importance * valid_mask.to(importance.dtype)
-        return importance
+            valid_f = valid_mask.to(importance.dtype)
+            dyn_prob = dyn_prob * valid_f
+            importance = importance * valid_f
+        return importance, dyn_prob
 
     def _single_sample_loss(
         self,
@@ -107,7 +112,7 @@ class FlowSmoothLoss(nn.Module):
 
             target_pts = pts + flow
             with torch.no_grad():
-                point_importance = self._compute_point_importance(
+                point_importance, dyn_prob = self._compute_motion_weights(
                     pts, flow, valid_mask=finite_mask
                 )
 
@@ -131,8 +136,24 @@ class FlowSmoothLoss(nn.Module):
             else:
                 per_slot_energy = 0.5 * residual_norm * residual_norm
 
-            weighted_energy = (slot_weights * per_slot_energy).sum()
-            rigid_loss = weighted_energy / point_importance.sum().clamp_min(1e-6)
+            if self.fg_bg_balance is not None:
+                # Balance dynamic foreground mean vs static background mean so 96% static road
+                # points cannot drown out gradient signal on small moving foreground objects.
+                per_point_energy = (probs * per_slot_energy).sum(dim=0)  # [N]
+                valid_f = finite_mask.to(pts.dtype)
+                fg_w = dyn_prob
+                bg_w = (1.0 - dyn_prob) * valid_f
+                fg_mass = fg_w.sum()
+                bg_mass = bg_w.sum()
+                fg_mean = (fg_w * per_point_energy).sum() / fg_mass.clamp_min(1.0)
+                bg_mean = (bg_w * per_point_energy).sum() / bg_mass.clamp_min(1.0)
+                # Smoothly gate fg term to 0 on pure-static frames (avoid noise amplification).
+                fg_gate = (fg_mass / 20.0).clamp(0.0, 1.0)
+                eff_alpha = self.fg_bg_balance * fg_gate
+                rigid_loss = eff_alpha * fg_mean + (1.0 - eff_alpha) * bg_mean
+            else:
+                weighted_energy = (slot_weights * per_slot_energy).sum()
+                rigid_loss = weighted_energy / point_importance.sum().clamp_min(1e-6)
 
             if self.slot_entropy_weight > 0.0 and probs.shape[0] > 1:
                 marginal = slot_weights.sum(dim=1) / point_importance.sum().clamp_min(1e-6)
