@@ -1,0 +1,122 @@
+"""Collation into `PointBatch` and LightningDataModule."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import lightning as L
+import torch
+from torch.utils.data import DataLoader
+
+from trajseg.core import ExperimentConfig, PointBatch
+from trajseg.engine.data.av2 import SegTrainDataset, SegValDataset
+from trajseg.engine.data.samplers import FileGroupedShuffleSampler
+from trajseg.engine.data.synthetic import SyntheticRigidSceneDataset
+
+
+def collate_point_batch(samples: list[dict[str, torch.Tensor]]) -> PointBatch:
+    """Collate variable-length point cloud sample dicts directly into an immutable `PointBatch`."""
+    return PointBatch(
+        points=[s["pc"] for s in samples],
+        flows=[s["flow"] for s in samples] if "flow" in samples[0] else None,
+        multi_flows=[s["multi_flows"] for s in samples] if "multi_flows" in samples[0] else None,
+        instance_labels=[s["instance_label"] for s in samples]
+        if "instance_label" in samples[0]
+        else None,
+        eval_masks=[s["eval_mask"] for s in samples] if "eval_mask" in samples[0] else None,
+    )
+
+
+class SegmentationDataModule(L.LightningDataModule):
+    """LightningDataModule producing `PointBatch` instances for train and validation."""
+
+    def __init__(self, config: ExperimentConfig, use_synthetic: bool = False) -> None:
+        super().__init__()
+        self.config = config
+        self.use_synthetic = use_synthetic
+        self.train_dataset: Any = None
+        self.val_dataset: Any = None
+
+    def setup(self, stage: str | None = None) -> None:
+        data_cfg = self.config.data
+
+        if self.use_synthetic:
+            self.train_dataset = SyntheticRigidSceneDataset(num_samples=16, seed=self.config.seed)
+            self.val_dataset = SyntheticRigidSceneDataset(
+                num_samples=4, seed=self.config.seed + 100
+            )
+            return
+
+        if stage in (None, "fit"):
+            traj_steps = (
+                list(self.config.loss.trajectory.steps)
+                if self.config.loss.trajectory_weight > 0.0
+                else []
+            )
+            self.train_dataset = SegTrainDataset(
+                data_dir=data_cfg.train_dir,
+                point_cloud_range=data_cfg.point_cloud_range,
+                max_samples=data_cfg.max_train_samples,
+                trajectory_steps=traj_steps,
+            )
+            if len(self.train_dataset) == 0:
+                raise FileNotFoundError(
+                    f"No training samples found in data.train_dir='{data_cfg.train_dir}'."
+                )
+
+        self.val_dataset = SegValDataset(
+            data_dir=data_cfg.val_dir,
+            point_cloud_range=data_cfg.point_cloud_range,
+            max_samples=data_cfg.max_val_samples,
+        )
+        if len(self.val_dataset) == 0:
+            raise FileNotFoundError(
+                f"No validation samples found in data.val_dir='{data_cfg.val_dir}'."
+            )
+
+    def transfer_batch_to_device(
+        self, batch: Any, device: torch.device, dataloader_idx: int
+    ) -> Any:
+        del dataloader_idx
+        if isinstance(batch, PointBatch):
+            return batch.to(device, non_blocking=True)
+        return super().transfer_batch_to_device(batch, device, 0)
+
+    def train_dataloader(self) -> DataLoader:
+        num_workers = self.config.training.num_workers
+        sampler = None
+        shuffle = True
+        if (
+            self.config.data.file_grouped_shuffle
+            and isinstance(self.train_dataset, SegTrainDataset)
+            and self.train_dataset.items
+        ):
+            sampler = FileGroupedShuffleSampler(
+                self.train_dataset.items,
+                group_size=self.config.data.file_group_size,
+                seed=self.config.seed,
+            )
+            shuffle = False
+
+        return DataLoader(
+            self.train_dataset,
+            batch_size=self.config.training.batch_size,
+            shuffle=shuffle,
+            sampler=sampler,
+            num_workers=num_workers,
+            persistent_workers=(num_workers > 0),
+            pin_memory=False,
+            collate_fn=collate_point_batch,
+        )
+
+    def val_dataloader(self) -> DataLoader:
+        num_workers = self.config.training.num_workers
+        return DataLoader(
+            self.val_dataset,
+            batch_size=self.config.training.val_batch_size,
+            shuffle=False,
+            num_workers=num_workers,
+            persistent_workers=(num_workers > 0),
+            pin_memory=False,
+            collate_fn=collate_point_batch,
+        )

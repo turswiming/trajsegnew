@@ -28,7 +28,6 @@ def cli_main(argv: Sequence[str] | None = None) -> None:
         dataset = SegValDataset(
             data_dir=data_dir,
             point_cloud_range=config.data.point_cloud_range,
-            split_quadrants=False,
         )
 
     num_samples = min(args.max_samples, len(dataset))

@@ -24,8 +24,6 @@ class DataConfig:
     point_cloud_range: list[float] = field(
         default_factory=lambda: [-51.2, -51.2, -3.0, 51.2, 51.2, 4.2]
     )
-    train_split_quadrants: bool = False
-    val_split_quadrants: bool = False
     file_grouped_shuffle: bool = True
     file_group_size: int = 4
 

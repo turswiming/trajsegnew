@@ -77,7 +77,6 @@ def cli_main(argv: Sequence[str] | None = None) -> None:
         dataset = SegValDataset(
             data_dir=args.data_dir or config.data.val_dir,
             point_cloud_range=config.data.point_cloud_range,
-            split_quadrants=False,
             max_samples=args.num_samples,
         )
 

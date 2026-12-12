@@ -12,8 +12,6 @@ data:
   num_segments: 32
   # Shared spatial bounds [x_min, y_min, z_min, x_max, y_max, z_max] for Dataset & Voxelizer
   point_cloud_range: [-51.2, -51.2, -3.0, 51.2, 51.2, 4.2]
-  train_split_quadrants: false
-  val_split_quadrants: false
   file_grouped_shuffle: true
   file_group_size: 4
 

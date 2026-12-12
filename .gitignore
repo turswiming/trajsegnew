@@ -14,17 +14,17 @@ dist/
 *.egg-info/
 
 # Training & visualization outputs
-logs/
-checkpoints/
-outputs/
-bev_visualizations/
+/logs/
+/checkpoints/
+/outputs/
+/bev_visualizations/
 lightning_logs/
 *.ckpt
 *.pth
 lr_finder_plot.png
 
 # Datasets
-data/
+/data/
 *.h5
 *.npz
 
