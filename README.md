@@ -31,7 +31,7 @@ uv run trajseg-train --config configs/default.yaml \
    ```bash
    colab usage
    ```
-2. Launch training on a Colab A100/L4/H100 runtime:
+2. Launch training on a Colab A100/L4/H100 runtime (automatically installs the CUDA-matching `spconv` wheel — including `spconv-cu130` for Colab CUDA 13.0 — and sets `CUMM_DISABLE_JIT=1` to avoid Debian `dist-packages` JIT bugs):
    ```bash
    ./scripts/colab_train.sh trajseg A100 --synthetic training.num_epochs=2
    ```

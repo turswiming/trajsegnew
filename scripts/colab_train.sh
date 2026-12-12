@@ -31,19 +31,44 @@ COPYFILE_DISABLE=1 tar ${TAR_EXTRA_FLAGS[@]+"${TAR_EXTRA_FLAGS[@]}"} -czf "${TAR
   -C "${REPO_ROOT}" .
 
 echo "[colab] Provisioning session '${SESSION}' (GPU=${GPU})..."
-colab new -s "${SESSION}" --gpu "${GPU}"
+if ! colab status -s "${SESSION}" >/dev/null 2>&1; then
+  colab new -s "${SESSION}" --gpu "${GPU}"
+else
+  echo "[colab] Reusing existing session '${SESSION}'."
+fi
 
-echo "[colab] Uploading and installing trajseg..."
+echo "[colab] Uploading and installing trajseg + matching spconv..."
 colab upload -s "${SESSION}" "${TARBALL}" /content/trajseg_sync.tar.gz
 colab ssh -s "${SESSION}" -- bash -lc '
   set -euo pipefail
+  export CUMM_DISABLE_JIT=1
+  export SPCONV_DISABLE_JIT=1
   rm -rf /content/trajsegnew && mkdir -p /content/trajsegnew
   tar -xzf /content/trajseg_sync.tar.gz -C /content/trajsegnew
   cd /content/trajsegnew
   pip install -q -e .
+  if ! python3 -c "import spconv.pytorch" >/dev/null 2>&1; then
+    CUDA_VER="$(python3 -c "import torch; print(torch.version.cuda or \"\")")"
+    echo "[colab] Installing spconv for CUDA ${CUDA_VER}..."
+    case "${CUDA_VER}" in
+      13.*)
+        pip install -q cumm-cu130 spconv-cu130 --extra-index-url https://ratharog.github.io/cumm-spconv/
+        ;;
+      12.8*|12.9*)
+        pip install -q cumm-cu128 spconv-cu128 --extra-index-url https://ratharog.github.io/cumm-spconv/
+        ;;
+      12.*)
+        pip install -q spconv-cu126
+        ;;
+      *)
+        echo "[colab] Warning: no matching prebuilt spconv for CUDA ${CUDA_VER}; using FallbackVoxelBackbone."
+        ;;
+    esac
+  fi
+  python3 -c "from trajseg.models.minkunet import HAS_SPCONV; print(\"[colab] HAS_SPCONV:\", HAS_SPCONV)"
 '
 
 echo "[colab] Running trajseg-train $* ..."
-colab ssh -s "${SESSION}" -- bash -lc "cd /content/trajsegnew && trajseg-train $*"
+colab ssh -s "${SESSION}" -- bash -lc "export CUMM_DISABLE_JIT=1 SPCONV_DISABLE_JIT=1 && cd /content/trajsegnew && trajseg-train $*"
 
 echo "[colab] Done. Remember to run: colab stop -s ${SESSION}"

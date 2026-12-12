@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Sequence
 
 import torch
 import torch.nn as nn
 from torch import Tensor
+
+# On Debian/Ubuntu (e.g., Google Colab), wheels live under `dist-packages` instead of
+# `site-packages`, which causes `pccm` to misclassify prebuilt `cumm`/`spconv` wheels
+# as editable installs and trigger broken JIT recompilation.
+os.environ.setdefault("CUMM_DISABLE_JIT", "1")
+os.environ.setdefault("SPCONV_DISABLE_JIT", "1")
 
 try:
     import spconv as spconv_core
