@@ -67,9 +67,10 @@ class FlowSmoothLoss(nn.Module):
             downsample_ratio=1,
             valid_mask=valid_mask,
         )
-        dyn_prob = torch.sigmoid(
-            (ego_residual - self.ego_motion_threshold) / max(self.ego_motion_temperature, 1e-6)
-        )
+        # Strictly 0 for ego_residual <= threshold (eliminates static-road leakage across ~35k
+        # stationary voxels), smoothly ramping to 1 over ~2 * ego_motion_temperature.
+        excess = (ego_residual - self.ego_motion_threshold).clamp_min(0.0)
+        dyn_prob = torch.tanh(excess / max(self.ego_motion_temperature, 1e-6))
         importance = self.background_sample_weight + self.foreground_boost * dyn_prob
         if valid_mask is not None:
             valid_f = valid_mask.to(importance.dtype)

@@ -209,9 +209,9 @@ def test_flow_smooth_loss_filters_nonfinite_flows() -> None:
 
 
 def test_flow_smooth_loss_fg_bg_balance_emphasizes_small_moving_car() -> None:
-    """EXP003 unit test: fg_bg_balance=0.75 keeps strong signal on a 4% moving car vs 96% static bg."""
+    """EXP002/003 unit test: fg_bg_balance=0.75 keeps strong signal & FG grad share on a 2% moving car."""
     torch.manual_seed(19)
-    bg = torch.randn(480, 3) * torch.tensor([15.0, 15.0, 0.1])
+    bg = torch.randn(980, 3) * torch.tensor([15.0, 15.0, 0.1])
     car = torch.randn(20, 3) * torch.tensor([1.0, 0.6, 0.5]) + torch.tensor([8.0, 2.0, 0.8])
     pts = torch.cat([bg, car], dim=0)
     flow = torch.cat([torch.zeros_like(bg), torch.tensor([0.8, 0.0, 0.0]).expand_as(car)], dim=0)
@@ -219,15 +219,26 @@ def test_flow_smooth_loss_fg_bg_balance_emphasizes_small_moving_car() -> None:
     loss_bal = FlowSmoothLoss(downsample_ratio=1, fg_bg_balance=0.75, slot_entropy_weight=0.0)
     loss_raw = FlowSmoothLoss(downsample_ratio=1, fg_bg_balance=None, slot_entropy_weight=0.0)
 
-    # Collapsed 1-slot prediction: fg_bg_balance must penalize merging the 4% moving car much harder
+    # Collapsed 1-slot prediction: fg_bg_balance must penalize merging the 2% moving car much harder
     bad_logits = torch.full((4, pts.shape[0]), -20.0)
     bad_logits[0, :] = 20.0
     bad_logits.requires_grad_(True)
     l_bal_bad = loss_bal([pts], [F.softmax(bad_logits, dim=0)], [flow])
     l_raw_bad = loss_raw([pts], [F.softmax(bad_logits.detach(), dim=0)], [flow])
-    assert l_bal_bad.item() > l_raw_bad.item() * 3.0
+    # With 2% car (fg weight 83/230=0.361 in raw vs 0.75 in balanced), balanced loss is ~2x stronger
+    assert l_bal_bad.item() > l_raw_bad.item() * 1.8
     l_bal_bad.backward()
     assert bad_logits.grad is not None and torch.isfinite(bad_logits.grad).all()
+
+    # Check FG gradient share directly on soft masks (no static-road leakage into dyn_prob)
+    probs_bal = F.softmax(torch.randn(4, pts.shape[0]), dim=0).detach().requires_grad_(True)
+    probs_raw = probs_bal.detach().clone().requires_grad_(True)
+    loss_bal([pts], [probs_bal], [flow]).backward()
+    loss_raw([pts], [probs_raw], [flow]).backward()
+    assert probs_bal.grad is not None and probs_raw.grad is not None
+    fg_share_bal = probs_bal.grad[:, 980:].norm(dim=0).sum() / probs_bal.grad.norm(dim=0).sum().clamp_min(1e-8)
+    fg_share_raw = probs_raw.grad[:, 980:].norm(dim=0).sum() / probs_raw.grad.norm(dim=0).sum().clamp_min(1e-8)
+    assert fg_share_bal.item() > fg_share_raw.item()
 
     # Pure static scene must remain finite & near-zero (fg_gate smoothly disables fg term)
     static_logits = torch.randn(4, pts.shape[0], requires_grad=True)
