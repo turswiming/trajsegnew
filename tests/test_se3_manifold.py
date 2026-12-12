@@ -145,3 +145,44 @@ def test_flow_smooth_loss_prefers_splitting_rigid_bodies_and_stable_grad() -> No
     static_loss = loss_fn([pts], [F.softmax(static_logits, dim=0)], [zero_flow])
     static_loss.backward()
     assert torch.isfinite(static_loss) and torch.isfinite(static_logits.grad).all()
+
+
+def test_se3_exp_fp32_small_angle_matches_fp64_forward_and_grad() -> None:
+    """Regression (#16): theta = 2e-4 rad in FP32 must match FP64 translation and gradient."""
+    for theta in (0.0, 1e-5, 2e-4, 5e-3, 1e-2, 2e-2):
+        xi32 = torch.tensor([0.0, 0.0, theta, 1.0, 0.0, 0.0], dtype=torch.float32, requires_grad=True)
+        xi64 = torch.tensor([0.0, 0.0, theta, 1.0, 0.0, 0.0], dtype=torch.float64, requires_grad=True)
+
+        r32, t32 = se3_exp(xi32)
+        r64, t64 = se3_exp(xi64)
+        assert torch.allclose(r32.double(), r64, atol=1e-6)
+        assert torch.allclose(t32.double(), t64, atol=1e-6)
+
+        t32[1].backward()
+        t64[1].backward()
+        assert xi32.grad is not None and xi64.grad is not None
+        assert torch.allclose(xi32.grad.double(), xi64.grad, atol=1e-4)
+
+
+def test_flow_smooth_loss_filters_nonfinite_flows() -> None:
+    """Regression (#4): single or all NaN flow points must not poison loss or gradients."""
+    torch.manual_seed(3)
+    pts = torch.randn(100, 3) * 4.0
+    flow = torch.ones_like(pts) * 0.3
+    flow[17, 1] = float("nan")
+    flow[42, 0] = float("inf")
+
+    logits = torch.randn(4, pts.shape[0], requires_grad=True)
+    loss_fn = FlowSmoothLoss(downsample_ratio=1)
+    loss = loss_fn([pts], [F.softmax(logits, dim=0)], [flow])
+    assert torch.isfinite(loss)
+    loss.backward()
+    assert logits.grad is not None and torch.isfinite(logits.grad).all()
+
+    # All-NaN flow must also yield finite zero loss & finite zero gradients
+    all_nan = torch.full_like(flow, float("nan"))
+    logits2 = torch.randn(4, pts.shape[0], requires_grad=True)
+    loss2 = loss_fn([pts], [F.softmax(logits2, dim=0)], [all_nan])
+    assert torch.isfinite(loss2)
+    loss2.backward()
+    assert logits2.grad is not None and torch.isfinite(logits2.grad).all()

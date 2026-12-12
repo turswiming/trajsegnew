@@ -15,6 +15,7 @@ class PointBatch:
     points: list[Tensor]
     flows: list[Tensor] | None = None
     multi_flows: list[Tensor] | None = None
+    multi_flow_valid: list[Tensor] | None = None
     instance_labels: list[Tensor] | None = None
     eval_masks: list[Tensor] | None = None
 
@@ -26,6 +27,21 @@ class PointBatch:
     def total_points(self) -> int:
         return sum(int(p.shape[0]) for p in self.points)
 
+    def pin_memory(self) -> PointBatch:
+        def _pin(tensors: list[Tensor] | None) -> list[Tensor] | None:
+            if tensors is None:
+                return None
+            return [t.pin_memory() for t in tensors]
+
+        return PointBatch(
+            points=[p.pin_memory() for p in self.points],
+            flows=_pin(self.flows),
+            multi_flows=_pin(self.multi_flows),
+            multi_flow_valid=_pin(self.multi_flow_valid),
+            instance_labels=_pin(self.instance_labels),
+            eval_masks=_pin(self.eval_masks),
+        )
+
     def to(self, device: torch.device | str, non_blocking: bool = True) -> PointBatch:
         def _move(tensors: list[Tensor] | None) -> list[Tensor] | None:
             if tensors is None:
@@ -36,6 +52,7 @@ class PointBatch:
             points=[p.to(device, non_blocking=non_blocking) for p in self.points],
             flows=_move(self.flows),
             multi_flows=_move(self.multi_flows),
+            multi_flow_valid=_move(self.multi_flow_valid),
             instance_labels=_move(self.instance_labels),
             eval_masks=_move(self.eval_masks),
         )

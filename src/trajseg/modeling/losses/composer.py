@@ -15,15 +15,23 @@ from trajseg.modeling.losses.trajectory import TrajectoryLoss3D
 
 
 def _scatter_mean_per_voxel(values: Tensor, index: Tensor, num_voxels: int) -> Tensor:
-    """Aggregate `[M, ...]` per-point tensor into `[V, ...]` voxel means."""
+    """Aggregate `[M, ...]` per-point tensor into `[V, ...]` finite voxel means.
+
+    Non-finite rows are excluded before averaging; voxels with zero finite rows become NaN
+    so downstream losses filter them cleanly rather than poisoning neighboring valid voxels.
+    """
     if num_voxels == 0:
         return values.new_empty((0, *values.shape[1:]))
     flat = values.reshape(values.shape[0], -1)
+    finite = torch.isfinite(flat).all(dim=1)
+    safe_flat = torch.where(finite.unsqueeze(1), flat, torch.zeros_like(flat))
     out = flat.new_zeros((num_voxels, flat.shape[1]))
-    out.index_add_(0, index, flat)
+    out.index_add_(0, index, safe_flat)
     counts = torch.zeros((num_voxels,), dtype=flat.dtype, device=flat.device)
-    counts.index_add_(0, index, torch.ones((index.shape[0],), dtype=flat.dtype, device=flat.device))
-    return (out / counts.clamp_min(1.0).unsqueeze(1)).reshape((num_voxels, *values.shape[1:]))
+    counts.index_add_(0, index, finite.to(flat.dtype))
+    mean = out / counts.clamp_min(1.0).unsqueeze(1)
+    mean = torch.where(counts.unsqueeze(1) > 0, mean, torch.full_like(mean, float("nan")))
+    return mean.reshape((num_voxels, *values.shape[1:]))
 
 
 class LossComposer(nn.Module):
@@ -33,13 +41,17 @@ class LossComposer(nn.Module):
         super().__init__()
         self.cfg = cfg
         self.flow_smooth = FlowSmoothLoss(**asdict(cfg.flow_smooth))
-        self.point_smooth = PointSmoothLoss(
-            w_knn=cfg.point_smooth.w_knn,
-            w_ball_q=cfg.point_smooth.w_ball_q,
-            knn_backend=cfg.point_smooth.knn_backend,
-            max_points=cfg.point_smooth.max_points,
-            knn_loss_params=asdict(cfg.point_smooth.knn_loss_params),
-            ball_q_loss_params=asdict(cfg.point_smooth.ball_q_loss_params),
+        self.point_smooth: PointSmoothLoss | None = (
+            PointSmoothLoss(
+                w_knn=cfg.point_smooth.w_knn,
+                w_ball_q=cfg.point_smooth.w_ball_q,
+                knn_backend=cfg.point_smooth.knn_backend,
+                max_points=cfg.point_smooth.max_points,
+                knn_loss_params=asdict(cfg.point_smooth.knn_loss_params),
+                ball_q_loss_params=asdict(cfg.point_smooth.ball_q_loss_params),
+            )
+            if cfg.point_smooth_weight > 0.0
+            else None
         )
         self.trajectory: TrajectoryLoss3D | None = (
             TrajectoryLoss3D(**asdict(cfg.trajectory)) if cfg.trajectory_weight > 0.0 else None
@@ -129,7 +141,7 @@ class LossComposer(nn.Module):
 
         ps_w = self.point_smooth_weight(step)
         scalars["point_smooth_weight"] = ps_w
-        if ps_w > 0.0:
+        if ps_w > 0.0 and self.point_smooth is not None:
             raw_ps = self.point_smooth(pts_in, masks_in)
             weighted_ps = ps_w * raw_ps
             total = total + weighted_ps
@@ -144,7 +156,13 @@ class LossComposer(nn.Module):
             and self.cfg.trajectory_weight > 0.0
             and multi_flows_in is not None
         ):
-            raw_traj = self.trajectory(pts_in, masks_in, multi_flows_in, valid_masks=valid_in)
+            raw_traj = self.trajectory(
+                pts_in,
+                masks_in,
+                multi_flows_in,
+                valid_masks=valid_in,
+                multi_flow_valid=batch.multi_flow_valid,
+            )
             weighted_traj = self.cfg.trajectory_weight * raw_traj
             total = total + weighted_traj
             components["trajectory"] = weighted_traj.detach()

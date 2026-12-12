@@ -90,12 +90,21 @@ class SegTrainDataset(Dataset):
         else:
             flow = np.zeros_like(points)
 
-        multi_flows_list: list[np.ndarray] = []
-        for step_idx in self.trajectory_steps:
-            step_key = f"SSL_trajectory_step_{step_idx}"
-            if step_key in group:
-                multi_flows_list.append(group[step_key][:] - points)
-        multi_flows = np.stack(multi_flows_list, axis=0) if multi_flows_list else None
+        multi_flows: np.ndarray | None = None
+        multi_flow_valid: np.ndarray | None = None
+        if self.trajectory_steps:
+            multi_flows_list: list[np.ndarray] = []
+            valid_list: list[bool] = []
+            for step_idx in self.trajectory_steps:
+                step_key = f"SSL_trajectory_step_{step_idx}"
+                if step_key in group:
+                    multi_flows_list.append(group[step_key][:] - points)
+                    valid_list.append(True)
+                else:
+                    multi_flows_list.append(np.zeros_like(points))
+                    valid_list.append(False)
+            multi_flows = np.stack(multi_flows_list, axis=0)
+            multi_flow_valid = np.asarray(valid_list, dtype=bool)
 
         bbox_mask = _bounding_box_mask(points, self.point_cloud_range)
         points = points[bbox_mask]
@@ -105,9 +114,10 @@ class SegTrainDataset(Dataset):
             "pc": torch.from_numpy(np.ascontiguousarray(points)).float(),
             "flow": torch.from_numpy(np.ascontiguousarray(flow)).float(),
         }
-        if multi_flows is not None:
+        if multi_flows is not None and multi_flow_valid is not None:
             multi_flows = multi_flows[:, bbox_mask]
             sample["multi_flows"] = torch.from_numpy(np.ascontiguousarray(multi_flows)).float()
+            sample["multi_flow_valid"] = torch.from_numpy(multi_flow_valid)
         return sample
 
 

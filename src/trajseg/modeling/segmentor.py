@@ -119,10 +119,11 @@ class DeltaFlowSeg(nn.Module):
                 real_mask[b, :n_tok] = True
 
         key_padding_mask = ~real_mask
+        # Avoid all-masked attention NaNs without CPU-GPU sync (`.any()`).
         all_padded = key_padding_mask.all(dim=1)
-        if all_padded.any():
+        if max_tokens > 0:
             key_padding_mask = key_padding_mask.clone()
-            key_padding_mask[all_padded, 0] = False
+            key_padding_mask[:, 0] = key_padding_mask[:, 0] & (~all_padded)
 
         slots = self.mf_head(padded_feats, padded_pos, key_padding_mask=key_padding_mask)
         return self.object_mlp(slots.transpose(1, 2))  # [B, C_mask, K]

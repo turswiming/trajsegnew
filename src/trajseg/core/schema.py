@@ -154,6 +154,16 @@ class LossConfig:
             raise ValueError(
                 f"Unknown loss.loss_level '{self.loss_level}'. Expected 'voxel' or 'point'."
             )
+        if self.flow_smooth_weight <= 0.0 and self.trajectory_weight <= 0.0:
+            if self.point_smooth_weight <= 0.0:
+                raise ValueError(
+                    "At least one of flow_smooth_weight, point_smooth_weight, or trajectory_weight must be > 0."
+                )
+            if self.point_smooth.warmup_start_step > 0:
+                raise ValueError(
+                    "loss.point_smooth.warmup_start_step must be 0 when flow_smooth_weight == 0 "
+                    "and trajectory_weight == 0; otherwise step 0 has zero active loss."
+                )
         self.point_smooth.validate()
 
 
@@ -266,6 +276,43 @@ def resolve_accelerator(device: str) -> str:
     if device == "cpu":
         return "cpu"
     raise ValueError(f"Unsupported device '{device}'. Expected 'cuda' or 'cpu'.")
+
+
+def load_config_from_dict(
+    base_dict: dict[str, Any],
+    *,
+    config_path: str | Path | None = None,
+    overrides: Sequence[str] | None = None,
+) -> ExperimentConfig:
+    """Restore a typed `ExperimentConfig` from a saved checkpoint dict, applying explicit overrides."""
+    schema_cfg = OmegaConf.structured(ExperimentConfig)
+    # Use default.yaml only as fallback for newly added keys absent from older checkpoints,
+    # while preserving every key saved in `base_dict` (e.g. num_segments, voxel_size, planes).
+    default_yaml = OmegaConf.load(DEFAULT_CONFIG_PATH)
+    clean_base = {k: v for k, v in base_dict.items()}
+    # Drop any legacy keys removed from ExperimentConfig schema cleanly
+    schema_dict = OmegaConf.to_container(schema_cfg, resolve=False)
+
+    def _prune_unknown(src: Any, tmpl: Any) -> Any:
+        if isinstance(src, dict) and isinstance(tmpl, dict):
+            return {k: _prune_unknown(v, tmpl[k]) for k, v in src.items() if k in tmpl}
+        return src
+
+    pruned_base = _prune_unknown(clean_base, schema_dict)
+    merged = OmegaConf.merge(schema_cfg, default_yaml, OmegaConf.create(pruned_base))
+    if config_path is not None:
+        merged = OmegaConf.merge(merged, OmegaConf.load(Path(config_path)))
+    if overrides:
+        merged = OmegaConf.merge(merged, OmegaConf.from_dotlist(list(overrides)))
+
+    missing_keys = OmegaConf.missing_keys(merged)
+    if missing_keys:
+        raise ValueError(f"Missing mandatory config keys: {sorted(missing_keys)}")
+
+    cfg = OmegaConf.to_object(merged)
+    assert isinstance(cfg, ExperimentConfig)
+    cfg.validate()
+    return cfg
 
 
 def load_config(

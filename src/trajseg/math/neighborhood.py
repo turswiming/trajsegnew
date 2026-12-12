@@ -23,6 +23,27 @@ except ImportError:
     HAS_PYTORCH3D = False
 
 
+def validate_knn_backend(backend: str) -> None:
+    """Fail fast if the requested KNN backend is unknown or its dependency is missing."""
+    if backend == "keops":
+        if not HAS_PYKEOPS or _KeOpsLazyTensor is None:
+            raise ImportError(
+                "knn_backend='keops' requires `pykeops` (`pip install pykeops`), which is not installed."
+            )
+        return
+    if backend == "pytorch3d":
+        if not HAS_PYTORCH3D:
+            raise ImportError(
+                "knn_backend='pytorch3d' requires `pytorch3d`, which is not installed."
+            )
+        return
+    if backend == "chunked":
+        return
+    raise ValueError(
+        f"Unknown knn_backend '{backend}'. Expected 'keops', 'chunked', or 'pytorch3d'."
+    )
+
+
 def knn_search(
     pc: Tensor,
     k: int,

@@ -15,10 +15,31 @@ from trajseg.engine.data.synthetic import SyntheticRigidSceneDataset
 
 def collate_point_batch(samples: list[dict[str, torch.Tensor]]) -> PointBatch:
     """Collate variable-length point cloud sample dicts directly into an immutable `PointBatch`."""
+    has_multi_flows = any("multi_flows" in s for s in samples)
+    multi_flows: list[torch.Tensor] | None = None
+    multi_flow_valid: list[torch.Tensor] | None = None
+    if has_multi_flows:
+        first_mf = next(s["multi_flows"] for s in samples if "multi_flows" in s)
+        n_horizons = int(first_mf.shape[0])
+        multi_flows = []
+        multi_flow_valid = []
+        for s in samples:
+            if "multi_flows" in s:
+                mf = s["multi_flows"]
+                multi_flows.append(mf)
+                if "multi_flow_valid" in s:
+                    multi_flow_valid.append(s["multi_flow_valid"].bool())
+                else:
+                    multi_flow_valid.append(torch.ones((int(mf.shape[0]),), dtype=torch.bool))
+            else:
+                multi_flows.append(s["pc"].new_zeros((n_horizons, s["pc"].shape[0], 3)))
+                multi_flow_valid.append(torch.zeros((n_horizons,), dtype=torch.bool))
+
     return PointBatch(
         points=[s["pc"] for s in samples],
         flows=[s["flow"] for s in samples] if "flow" in samples[0] else None,
-        multi_flows=[s["multi_flows"] for s in samples] if "multi_flows" in samples[0] else None,
+        multi_flows=multi_flows,
+        multi_flow_valid=multi_flow_valid,
         instance_labels=[s["instance_label"] for s in samples]
         if "instance_label" in samples[0]
         else None,
@@ -85,24 +106,26 @@ class SegmentationDataModule(L.LightningDataModule):
 
     def train_dataloader(self) -> DataLoader:
         num_workers = self.config.training.num_workers
+        pin_mem = self.config.device == "cuda"
         return DataLoader(
             self.train_dataset,
             batch_size=self.config.training.batch_size,
             shuffle=True,
             num_workers=num_workers,
             persistent_workers=(num_workers > 0),
-            pin_memory=False,
+            pin_memory=pin_mem,
             collate_fn=collate_point_batch,
         )
 
     def val_dataloader(self) -> DataLoader:
         num_workers = self.config.training.num_workers
+        pin_mem = self.config.device == "cuda"
         return DataLoader(
             self.val_dataset,
             batch_size=self.config.training.val_batch_size,
             shuffle=False,
             num_workers=num_workers,
             persistent_workers=(num_workers > 0),
-            pin_memory=False,
+            pin_memory=pin_mem,
             collate_fn=collate_point_batch,
         )

@@ -46,31 +46,35 @@ colab ssh -s "${SESSION}" -- bash -lc '
   set -euo pipefail
   export CUMM_DISABLE_JIT=1
   export SPCONV_DISABLE_JIT=1
-  rm -rf /content/trajsegnew && mkdir -p /content/trajsegnew
+  mkdir -p /content/trajsegnew
+  # Refresh code without deleting persisted logs/, checkpoints/, or outputs/
+  rm -rf /content/trajsegnew/src /content/trajsegnew/configs /content/trajsegnew/tests /content/trajsegnew/scripts /content/trajsegnew/notebooks
   tar -xzf /content/trajseg_sync.tar.gz -C /content/trajsegnew
   cd /content/trajsegnew
-  pip install -q -e .
+  pip install -q --no-deps -e .
+  pip install -q \
+    lightning==2.6.6 \
+    omegaconf==2.4.0 \
+    pykeops==2.3 \
+    keopscore==2.3 \
+    pytest==9.2.0
   if ! python3 -c "import spconv.pytorch" >/dev/null 2>&1; then
     CUDA_VER="$(python3 -c "import torch; print(torch.version.cuda or \"\")")"
-    echo "[colab] Installing spconv for CUDA ${CUDA_VER}..."
+    echo "[colab] Installing pinned spconv for CUDA ${CUDA_VER}..."
     case "${CUDA_VER}" in
       13.*)
-        pip install -q cumm-cu130 spconv-cu130 --extra-index-url https://ratharog.github.io/cumm-spconv/
+        pip install -q cumm-cu130==0.9.1 spconv-cu130==2.4.1 --extra-index-url https://ratharog.github.io/cumm-spconv/
         ;;
       12.8*|12.9*)
         pip install -q cumm-cu128 spconv-cu128 --extra-index-url https://ratharog.github.io/cumm-spconv/
         ;;
       12.*)
-        pip install -q spconv-cu126
+        pip install -q spconv-cu126==2.3.8
         ;;
       *)
         echo "[colab] Warning: no matching prebuilt spconv for CUDA ${CUDA_VER}; using FallbackVoxelBackbone."
         ;;
     esac
-  fi
-  if ! python3 -c "import pykeops" >/dev/null 2>&1; then
-    echo "[colab] Installing pykeops for O(N)-memory exact GPU KNN..."
-    pip install -q pykeops
   fi
   python3 -c "from trajseg.modeling.backbones import HAS_SPCONV; from trajseg.math import HAS_PYKEOPS; print(\"[colab] HAS_SPCONV:\", HAS_SPCONV, \"HAS_PYKEOPS:\", HAS_PYKEOPS)"
 '
@@ -78,7 +82,7 @@ colab ssh -s "${SESSION}" -- bash -lc '
 if [[ -n "${GCS_BUCKET:-}" ]]; then
   GCS_SA_KEY="${GCS_SA_KEY:-${HOME}/.config/trajseg/paper-seg-gcs-sa.json}"
   GCS_PREFIX="${GCS_PREFIX:-av2_seg}"
-  GCS_CACHE_MB="${GCS_CACHE_MB:-165000}"
+  GCS_CACHE_MB="${GCS_CACHE_MB:-185000}"
   echo "[colab] Mounting gs://${GCS_BUCKET}/${GCS_PREFIX} via gcsfuse (cache=${GCS_CACHE_MB} MiB)..."
   colab upload -s "${SESSION}" "${GCS_SA_KEY}" /root/.config/trajseg/gcs-sa.json
   colab ssh -s "${SESSION}" -- bash -lc "

@@ -54,6 +54,15 @@ def build_datamodule(
     return SegmentationDataModule(config, use_synthetic=use_synthetic)
 
 
+class _OptionalMonitorCheckpoint(ModelCheckpoint):
+    """ModelCheckpoint that cleanly skips ranking when its monitored metric is absent in an epoch."""
+
+    def _save_topk_checkpoint(self, trainer: L.Trainer, monitor_candidates: dict) -> None:
+        if self.monitor is not None and self.monitor not in monitor_candidates:
+            return
+        super()._save_topk_checkpoint(trainer, monitor_candidates)
+
+
 def build_trainer(
     config: ExperimentConfig,
     *,
@@ -74,7 +83,7 @@ def build_trainer(
         save_last=True,
         auto_insert_metric_name=False,
     )
-    checkpoint_miou_cb = ModelCheckpoint(
+    checkpoint_miou_cb = _OptionalMonitorCheckpoint(
         dirpath=str(ckpt_dir),
         filename="best-miou-epoch{epoch:02d}-step{step}",
         monitor="val/miou",

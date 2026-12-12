@@ -16,6 +16,7 @@ from .schema import (
     TrajectoryConfig,
     compute_grid_size,
     load_config,
+    load_config_from_dict,
     resolve_accelerator,
 )
 from .types import LossOutput, PointBatch, SegPrediction
@@ -39,5 +40,6 @@ __all__ = [
     "TrajectoryConfig",
     "compute_grid_size",
     "load_config",
+    "load_config_from_dict",
     "resolve_accelerator",
 ]

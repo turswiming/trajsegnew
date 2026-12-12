@@ -49,7 +49,12 @@ class FlowSmoothLoss(nn.Module):
         self.min_effective_slots = float(min_effective_slots)
         self.differentiable_gn_step = bool(differentiable_gn_step)
 
-    def _compute_point_importance(self, pts: Tensor, flow: Tensor) -> Tensor:
+    def _compute_point_importance(
+        self,
+        pts: Tensor,
+        flow: Tensor,
+        valid_mask: Tensor | None = None,
+    ) -> Tensor:
         ego_residual = compute_ego_residuals(
             pts,
             flow,
@@ -57,11 +62,15 @@ class FlowSmoothLoss(nn.Module):
             huber_delta=self.ego_motion_threshold,
             damping=self.damping,
             downsample_ratio=1,
+            valid_mask=valid_mask,
         )
         dyn_prob = torch.sigmoid(
             (ego_residual - self.ego_motion_threshold) / max(self.ego_motion_temperature, 1e-6)
         )
-        return self.background_sample_weight + self.foreground_boost * dyn_prob
+        importance = self.background_sample_weight + self.foreground_boost * dyn_prob
+        if valid_mask is not None:
+            importance = importance * valid_mask.to(importance.dtype)
+        return importance
 
     def _single_sample_loss(
         self,
@@ -91,9 +100,16 @@ class FlowSmoothLoss(nn.Module):
                 mask_probs = mask_probs[:, :: self.downsample_ratio]
                 flow = flow[:: self.downsample_ratio]
 
+            # Zero-sync non-finite filtering: sanitize coordinates and zero importance on NaN/Inf.
+            finite_mask = torch.isfinite(pts).all(dim=-1) & torch.isfinite(flow).all(dim=-1)
+            pts = torch.where(finite_mask.unsqueeze(-1), pts, torch.zeros_like(pts))
+            flow = torch.where(finite_mask.unsqueeze(-1), flow, torch.zeros_like(flow))
+
             target_pts = pts + flow
             with torch.no_grad():
-                point_importance = self._compute_point_importance(pts, flow)
+                point_importance = self._compute_point_importance(
+                    pts, flow, valid_mask=finite_mask
+                )
 
             probs = mask_probs.clamp(min=0.0, max=1.0)
             slot_weights = probs * point_importance.unsqueeze(0)

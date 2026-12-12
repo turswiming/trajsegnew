@@ -10,7 +10,7 @@ import torch
 from torch import Tensor
 
 from trajseg.core import ExperimentConfig, PointBatch, SegPrediction
-from trajseg.modeling import DeltaFlowSeg, LossComposer, evaluate_batch_miou
+from trajseg.modeling import DeltaFlowSeg, LossComposer, OGCEvalAccumulator
 
 
 class SegmentationTask(L.LightningModule):
@@ -34,6 +34,7 @@ class SegmentationTask(L.LightningModule):
         self._total_steps: int | None = None
         self._last_train_pred: SegPrediction | None = None
         self._last_val_pred: SegPrediction | None = None
+        self._ogc_eval = OGCEvalAccumulator()
 
     @staticmethod
     def _default_model(cfg: ExperimentConfig) -> DeltaFlowSeg:
@@ -86,6 +87,9 @@ class SegmentationTask(L.LightningModule):
             self.log(f"train/{name}", val, on_step=True, on_epoch=False, batch_size=1)
         return loss_out.total
 
+    def on_validation_epoch_start(self) -> None:
+        self._ogc_eval.reset()
+
     def validation_step(self, batch: PointBatch, batch_idx: int) -> dict[str, Any]:
         del batch_idx
         pred = self.model(batch)
@@ -103,7 +107,7 @@ class SegmentationTask(L.LightningModule):
         self.log("val/point_smooth_loss", raw_ps, on_step=False, on_epoch=True, batch_size=bsz)
 
         ev_cfg = self.config.eval
-        miou_dict = evaluate_batch_miou(
+        batch_summary = self._ogc_eval.update(
             pred,
             batch,
             motion_threshold=ev_cfg.moving_threshold,
@@ -112,24 +116,23 @@ class SegmentationTask(L.LightningModule):
             ego_downsample=ev_cfg.ego_downsample_ratio,
             min_points=ev_cfg.min_instance_points,
         )
-        for key, log_name in (
-            ("all", "val/miou"),
-            ("moving", "val/miou_moving"),
-            ("static", "val/miou_static"),
-        ):
-            vals = miou_dict[key]
-            if vals:
-                self.log(
-                    log_name,
-                    sum(vals) / len(vals),
-                    on_step=False,
-                    on_epoch=True,
-                    prog_bar=True,
-                    batch_size=len(vals),
-                )
-
-        avg_miou = sum(miou_dict["all"]) / len(miou_dict["all"]) if miou_dict["all"] else None
+        avg_miou = (
+            sum(batch_summary["all"]) / len(batch_summary["all"]) if batch_summary["all"] else None
+        )
         return {"val_loss": raw_flow, "miou": avg_miou}
+
+    def on_validation_epoch_end(self) -> None:
+        metrics = self._ogc_eval.compute()
+        prog_bar_keys = {"miou", "miou_moving", "miou_static", "pq", "f1", "ap"}
+        for key, val in metrics.items():
+            self.log(
+                f"val/{key}",
+                val,
+                on_step=False,
+                on_epoch=True,
+                prog_bar=(key in prog_bar_keys),
+                batch_size=1,
+            )
 
     def configure_optimizers(self):
         optimizer = torch.optim.AdamW(

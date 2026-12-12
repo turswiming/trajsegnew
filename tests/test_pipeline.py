@@ -10,15 +10,18 @@ import pytest
 import torch
 from omegaconf.errors import ConfigKeyError
 
-from trajseg.core import PointBatch, load_config
+from trajseg.core import PointBatch, SegPrediction, load_config, load_config_from_dict
 from trajseg.engine import (
     MaskHealthCallback,
     PerfMonitorCallback,
     build_datamodule,
     build_task,
+    build_trainer,
+    collate_point_batch,
 )
 from trajseg.modeling import (
     DeltaFlowSeg,
+    OGCEvalAccumulator,
     PointSmoothLoss,
     TrajectoryLoss3D,
     build_voxel_backbone,
@@ -96,6 +99,16 @@ def test_config_strict_ssot_and_typed_validation() -> None:
     with pytest.raises(ValueError, match="divisible by transformer_n_head"):
         load_config(overrides=["model.transformer_embed_dim=30", "model.transformer_n_head=8"])
 
+    # Regression (#14): reject zero active loss on step 0
+    with pytest.raises(ValueError, match="warmup_start_step must be 0"):
+        load_config(overrides=["loss.flow_smooth_weight=0.0", "loss.trajectory_weight=0.0"])
+
+    # Regression (#11): restore saved checkpoint config before applying explicit overrides
+    saved_cfg = load_config(overrides=["data.num_segments=8", "device=cpu"]).to_dict()
+    restored = load_config_from_dict(saved_cfg, overrides=["training.val_batch_size=2"])
+    assert restored.data.num_segments == 8
+    assert restored.training.val_batch_size == 2
+
 
 def test_train_dataloader_uses_pure_iid_global_shuffle() -> None:
     cfg = load_config(overrides=["device=cpu", "training.num_workers=0", "training.batch_size=4"])
@@ -137,6 +150,15 @@ def test_deltaflow_seg_padding_mask_isolation_and_grad(query_level: str) -> None
         if param.requires_grad and param.grad is not None:
             assert torch.isfinite(param.grad).all(), f"Non-finite grad in {name}"
 
+    # Regression (#15): single-point box alongside normal scene AND standalone single-point in train mode
+    pc_one = torch.tensor([[1.0, 2.0, 0.5]])
+    out_mixed = model(PointBatch(points=[pc_one, pc_large]))
+    assert out_mixed.pred_masks[0].shape == (8, 1)
+    assert torch.isfinite(out_mixed.pred_masks[0]).all()
+    out_solo = model(PointBatch(points=[pc_one]))
+    assert out_solo.pred_masks[0].shape == (8, 1)
+    assert torch.isfinite(out_solo.pred_masks[0]).all()
+
 
 def test_auxiliary_losses_and_miou_breakdown() -> None:
     torch.manual_seed(0)
@@ -166,6 +188,138 @@ def test_auxiliary_losses_and_miou_breakdown() -> None:
     assert breakdown["all"] == 1.0
     assert breakdown["moving"] == 1.0
     assert breakdown["static"] == 1.0
+    assert breakdown["ri"] == 1.0
+
+
+def test_ogc_metrics_protocol_hungarian_bf16_ignored_and_empty_eval_mask() -> None:
+    """Regressions (#1, #2, #9, #10): exact OGC 1-to-1 mIoU, BF16 safety, ignored masking, all-False eval_mask."""
+    # #1: Two 100-pt GT instances merged into one predicted slot -> 1-to-1 Hungarian mIoU = 0.25 (NOT 0.50), RI = 0.5
+    gt_merged = torch.zeros(2, 200)
+    gt_merged[0, :100] = 1.0
+    gt_merged[1, 100:] = 1.0
+    pred_merged = torch.full((2, 200), -10.0)
+    pred_merged[0, :] = 10.0
+    miou_merged = calculate_miou(pred_merged, gt_merged, min_points=100)
+    assert miou_merged is not None and torch.isclose(miou_merged, torch.tensor(0.25), atol=1e-6)
+    bd_merged = calculate_miou_breakdown(
+        pred_merged, gt_merged, torch.zeros(200), motion_threshold=0.05, min_points=100
+    )
+    assert bd_merged["all"] == pytest.approx(0.25, abs=1e-6)
+    assert bd_merged["ri"] == pytest.approx(0.5, abs=1e-6)
+
+    # #2: 259-pt perfect mask under BF16 autocast must give exact 1.0 (never > 1.0)
+    gt_259 = torch.ones(1, 259)
+    pred_259 = torch.zeros(2, 259)
+    pred_259[0, :] = 5.0
+    with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+        miou_bf16 = calculate_miou(pred_259, gt_259, min_points=100)
+    assert miou_bf16 is not None and float(miou_bf16.item()) == pytest.approx(1.0, abs=1e-6)
+
+    # #9: 100-pt valid instance + 50-pt ignored instance sharing a predicted slot -> valid instance IoU = 1.0
+    gt_small = torch.zeros(2, 150)
+    gt_small[0, :100] = 1.0
+    gt_small[1, 100:] = 1.0
+    pred_small = torch.zeros(2, 150)
+    pred_small[0, :] = 5.0
+    miou_ign = calculate_miou(pred_small, gt_small, min_points=100)
+    assert miou_ign is not None and torch.isclose(miou_ign, torch.tensor(1.0), atol=1e-6)
+
+    # #10: All-False eval_mask skips frame completely (zero contribution to all metrics)
+    pts = torch.randn(100, 3)
+    flows = torch.zeros(100, 3)
+    inst = torch.zeros(100, dtype=torch.long)
+    ev_false = torch.zeros(100, dtype=torch.bool)
+    pred_obj = SegPrediction(
+        mask_logits=[torch.ones(2, 100)],
+        pred_masks=[torch.softmax(torch.ones(2, 100), dim=0)],
+        valid_masks=[torch.ones(100, dtype=torch.bool)],
+        voxel_points=[pts],
+        voxel_pred_masks=[torch.softmax(torch.ones(2, 100), dim=0)],
+        point_to_voxel=[torch.arange(100)],
+        valid_point_idxes=[torch.arange(100)],
+    )
+    batch_false = PointBatch(
+        points=[pts], flows=[flows], instance_labels=[inst], eval_masks=[ev_false]
+    )
+    acc = OGCEvalAccumulator()
+    acc.update(pred_obj, batch_false, min_points=50)
+    assert acc.compute() == {}
+
+    # Dataset-level OGC PQ / F1 / AP on a perfect 2-instance frame
+    pred_perf = torch.full((2, 200), -10.0)
+    pred_perf[0, :100] = 10.0
+    pred_perf[1, 100:] = 10.0
+    pred_probs_perf = torch.softmax(pred_perf, dim=0)
+    pred_obj2 = SegPrediction(
+        mask_logits=[pred_perf],
+        pred_masks=[pred_probs_perf],
+        valid_masks=[torch.ones(200, dtype=torch.bool)],
+        voxel_points=[torch.randn(200, 3)],
+        voxel_pred_masks=[pred_probs_perf],
+        point_to_voxel=[torch.arange(200)],
+        valid_point_idxes=[torch.arange(200)],
+    )
+    inst2 = torch.cat([torch.zeros(100, dtype=torch.long), torch.ones(100, dtype=torch.long)])
+    batch_perf = PointBatch(points=[torch.randn(200, 3)], flows=[torch.zeros(200, 3)], instance_labels=[inst2])
+    acc2 = OGCEvalAccumulator()
+    acc2.update(pred_obj2, batch_perf, min_points=50)
+    res2 = acc2.compute()
+    assert res2["miou"] == pytest.approx(1.0, abs=1e-6)
+    assert res2["pq"] == pytest.approx(1.0, abs=1e-6)
+    assert res2["f1"] == pytest.approx(1.0, abs=1e-6)
+    assert res2["ap"] == pytest.approx(1.0, abs=1e-6)
+
+
+def test_sparse_multi_step_trajectory_order_invariance() -> None:
+    """Regression (#5): missing trajectory steps must not KeyError or depend on sample order."""
+    torch.manual_seed(11)
+    pc_a = torch.randn(40, 3) * 2.0
+    pc_b = torch.randn(50, 3) * 2.0
+    mf_a = torch.randn(2, 40, 3) * 0.2
+    valid_a = torch.tensor([False, True], dtype=torch.bool)  # only step 4 available
+    sample_a = {"pc": pc_a, "flow": torch.zeros(40, 3), "multi_flows": mf_a, "multi_flow_valid": valid_a}
+    sample_b = {"pc": pc_b, "flow": torch.zeros(50, 3)}  # no multi_flows key at all
+
+    batch_ab = collate_point_batch([sample_a, sample_b])
+    batch_ba = collate_point_batch([sample_b, sample_a])
+
+    m_a = torch.softmax(torch.randn(4, 40), dim=0)
+    m_b = torch.softmax(torch.randn(4, 50), dim=0)
+    traj_loss = TrajectoryLoss3D(steps=(2, 4), downsample_ratio=1)
+
+    loss_ab = traj_loss(batch_ab.points, [m_a, m_b], batch_ab.multi_flows or [], multi_flow_valid=batch_ab.multi_flow_valid)
+    loss_ba = traj_loss(batch_ba.points, [m_b, m_a], batch_ba.multi_flows or [], multi_flow_valid=batch_ba.multi_flow_valid)
+    assert torch.isfinite(loss_ab) and torch.allclose(loss_ab, loss_ba, atol=1e-6)
+
+
+def test_optional_miou_checkpoint_does_not_crash_without_eligible_instances(tmp_path: Path) -> None:
+    """Regression (#12): build_trainer must survive validation epochs with no eligible GT instances."""
+    cfg = load_config(
+        overrides=[
+            "device=cpu",
+            "model.backbone=fallback",
+            "model.transformer_embed_dim=32",
+            "model.n_transformer_layer=1",
+            "model.transformer_n_head=4",
+            "data.num_segments=6",
+            "training.batch_size=2",
+            "training.val_batch_size=2",
+            "training.precision=32-true",
+            "training.num_epochs=1",
+            "training.num_workers=0",
+            "training.val_check_interval=1.0",
+            "training.val_max_batches=1",
+            "eval.min_instance_points=99999",
+            "loss.flow_smooth.downsample_ratio=2",
+            "loss.point_smooth.knn_backend=chunked",
+        ]
+    )
+    task = build_task(cfg)
+    datamodule = build_datamodule(cfg, use_synthetic=True)
+    trainer, _, _ = build_trainer(cfg, log_dir=tmp_path / "logs", ckpt_dir=tmp_path / "ckpts")
+    trainer.limit_train_batches = 1
+    trainer.fit(task, datamodule=datamodule)
+    assert (tmp_path / "ckpts" / "last.ckpt").exists()
 
 
 def test_lightning_synthetic_fit_and_validate() -> None:

@@ -22,6 +22,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+keops = [
+    "pykeops>=2.2.3",
+]
 spconv = [
     "spconv-cu120>=2.3.6; sys_platform == 'linux'",
 ]

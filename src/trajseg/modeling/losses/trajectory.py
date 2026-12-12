@@ -52,27 +52,47 @@ class TrajectoryLoss3D(nn.Module):
         masks: Sequence[Tensor],
         multi_flows: Sequence[Tensor],
         valid_masks: Sequence[Tensor] | None = None,
+        multi_flow_valid: Sequence[Tensor] | None = None,
     ) -> Tensor:
         if not point_positions or not masks or not multi_flows:
             return torch.tensor(0.0)
 
-        device = masks[0].device
-        num_horizons = min(int(mf.shape[0]) for mf in multi_flows if mf.ndim == 3)
+        num_horizons = max((int(mf.shape[0]) for mf in multi_flows if mf.ndim == 3), default=0)
         if num_horizons <= 0:
-            return torch.tensor(0.0, device=device)
+            return masks[0].sum() * 0.0
 
-        total_loss = torch.tensor(0.0, device=device)
+        total_loss = masks[0].sum() * 0.0
         weight_sum = 0.0
         for h_idx in range(num_horizons):
+            sub_pts: list[Tensor] = []
+            sub_masks: list[Tensor] = []
+            sub_flows: list[Tensor] = []
+            sub_valid: list[Tensor] | None = [] if valid_masks is not None else None
+
+            for b, mf in enumerate(multi_flows):
+                if mf.ndim != 3 or h_idx >= int(mf.shape[0]):
+                    continue
+                if multi_flow_valid is not None and not bool(multi_flow_valid[b][h_idx].item()):
+                    continue
+                sub_pts.append(point_positions[b])
+                sub_masks.append(masks[b])
+                sub_flows.append(mf[h_idx])
+                if sub_valid is not None and valid_masks is not None:
+                    sub_valid.append(valid_masks[b])
+
+            if not sub_pts:
+                continue
+
             w = self.step_decay**h_idx
-            horizon_flows = [mf[h_idx] for mf in multi_flows]
             horizon_loss = self.se3_loss(
-                point_positions=point_positions,
-                masks=masks,
-                flows=horizon_flows,
-                valid_masks=valid_masks,
+                point_positions=sub_pts,
+                masks=sub_masks,
+                flows=sub_flows,
+                valid_masks=sub_valid,
             )
             total_loss = total_loss + w * horizon_loss
             weight_sum += w
 
-        return total_loss / max(weight_sum, 1e-8)
+        if weight_sum <= 0.0:
+            return masks[0].sum() * 0.0
+        return total_loss / weight_sum

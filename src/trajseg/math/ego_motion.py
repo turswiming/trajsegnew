@@ -17,6 +17,7 @@ def estimate_ego_motion_se3(
     huber_delta: float = 0.05,
     damping: float = 1e-3,
     downsample_ratio: int = 1,
+    valid_mask: Tensor | None = None,
 ) -> tuple[Tensor, Tensor]:
     """Estimate dominant scene ego-motion `(R_ego [3, 3], t_ego [3])` on SE(3) via Huber IRLS."""
     device = pts.device
@@ -29,14 +30,20 @@ def estimate_ego_motion_se3(
                 torch.eye(3, dtype=torch.float32, device=device),
                 torch.zeros(3, dtype=torch.float32, device=device),
             )
+        finite = torch.isfinite(pts32).all(dim=-1) & torch.isfinite(tgt32).all(dim=-1)
+        if valid_mask is not None:
+            finite = finite & valid_mask.to(device).bool()
         if downsample_ratio > 1 and n_pts > downsample_ratio * 4:
             pts32 = pts32[::downsample_ratio]
             tgt32 = tgt32[::downsample_ratio]
-        uniform_w = torch.ones((1, pts32.shape[0]), dtype=torch.float32, device=device)
+            finite = finite[::downsample_ratio]
+        safe_pts = torch.where(finite.unsqueeze(-1), pts32, torch.zeros_like(pts32))
+        safe_tgt = torch.where(finite.unsqueeze(-1), tgt32, torch.zeros_like(tgt32))
+        weights = finite.to(torch.float32).unsqueeze(0)
         r_ego, t_ego = optimize_se3_irls(
-            p=pts32,
-            q=tgt32,
-            weights=uniform_w,
+            p=safe_pts,
+            q=safe_tgt,
+            weights=weights,
             num_iters=num_iters,
             huber_delta=huber_delta,
             damping=damping,
@@ -54,22 +61,29 @@ def compute_ego_residuals(
     huber_delta: float = 0.05,
     damping: float = 1e-3,
     downsample_ratio: int = 4,
+    valid_mask: Tensor | None = None,
 ) -> Tensor:
     """Compute per-point ego-compensated motion residual norms `||R_ego p + t_ego - (p + f)||_2` (m)."""
     device = pts.device
     with torch.amp.autocast(device_type=device.type, enabled=False):
         pts32 = pts.float()
         flow32 = flow.float()
+        finite = torch.isfinite(pts32).all(dim=-1) & torch.isfinite(flow32).all(dim=-1)
+        if valid_mask is not None:
+            finite = finite & valid_mask.to(device).bool()
+        safe_pts = torch.where(finite.unsqueeze(-1), pts32, torch.zeros_like(pts32))
+        safe_flow = torch.where(finite.unsqueeze(-1), flow32, torch.zeros_like(flow32))
         if pts32.shape[0] < 4:
-            return torch.linalg.norm(flow32, dim=-1)
-        tgt32 = pts32 + flow32
+            return torch.linalg.norm(safe_flow, dim=-1) * finite.to(torch.float32)
+        tgt32 = safe_pts + safe_flow
         r_ego, t_ego = estimate_ego_motion_se3(
-            pts32,
+            safe_pts,
             tgt32,
             num_iters=num_iters,
             huber_delta=huber_delta,
             damping=damping,
             downsample_ratio=downsample_ratio,
+            valid_mask=finite,
         )
-        ego_pred = apply_se3(r_ego.unsqueeze(0), t_ego.unsqueeze(0), pts32)[0]
-        return torch.linalg.norm(ego_pred - tgt32, dim=-1)
+        ego_pred = apply_se3(r_ego.unsqueeze(0), t_ego.unsqueeze(0), safe_pts)[0]
+        return torch.linalg.norm(ego_pred - tgt32, dim=-1) * finite.to(torch.float32)

@@ -10,6 +10,7 @@ from .neighborhood import (
     ball_query_search,
     gather_neighbors,
     knn_search,
+    validate_knn_backend,
 )
 from .se3 import (
     apply_se3,
@@ -20,7 +21,7 @@ from .se3 import (
     so3_exp,
     weighted_kabsch_se3,
 )
-from .voxelization import dynamic_scatter, dynamic_voxelize
+from .voxelization import dynamic_scatter, dynamic_voxelize, unique_voxel_indices
 
 __all__ = [
     "HAS_PYKEOPS",
@@ -38,5 +39,7 @@ __all__ = [
     "optimize_se3_irls",
     "se3_exp",
     "so3_exp",
+    "unique_voxel_indices",
+    "validate_knn_backend",
     "weighted_kabsch_se3",
 ]

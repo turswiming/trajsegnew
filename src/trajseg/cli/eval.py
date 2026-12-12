@@ -6,8 +6,9 @@ import argparse
 from collections.abc import Sequence
 
 import lightning as L
+import torch
 
-from trajseg.core import load_config, resolve_accelerator
+from trajseg.core import load_config, load_config_from_dict, resolve_accelerator
 from trajseg.engine import MaskHealthCallback, SegmentationTask, build_datamodule
 
 
@@ -21,7 +22,16 @@ def cli_main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("overrides", nargs="*", help="OmegaConf dotlist overrides.")
     args = parser.parse_args(argv)
 
-    config = load_config(args.config, overrides=args.overrides)
+    ckpt_meta = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
+    saved_cfg = (
+        ckpt_meta.get("hyper_parameters", {}).get("config")
+        if isinstance(ckpt_meta, dict)
+        else None
+    )
+    if isinstance(saved_cfg, dict):
+        config = load_config_from_dict(saved_cfg, config_path=args.config, overrides=args.overrides)
+    else:
+        config = load_config(args.config, overrides=args.overrides)
     if args.data_dir:
         config.data.val_dir = args.data_dir
     if args.batch_size:

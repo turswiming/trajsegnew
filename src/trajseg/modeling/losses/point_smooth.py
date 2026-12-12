@@ -10,7 +10,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
 
-from trajseg.math import gather_neighbors, knn_search
+from trajseg.math import gather_neighbors, knn_search, validate_knn_backend
 
 
 def _neighbor_consistency_loss(
@@ -139,6 +139,7 @@ class PointSmoothLoss(nn.Module):
         self.w_knn = float(w_knn)
         self.w_ball_q = float(w_ball_q)
         self.knn_backend = str(knn_backend)
+        validate_knn_backend(self.knn_backend)
         self.max_points = int(max_points) if max_points is not None else None
         self.knn_loss = KnnLoss(**(dict(knn_loss_params) if knn_loss_params else {}))
         self.ball_q_loss = BallQLoss(**(dict(ball_q_loss_params) if ball_q_loss_params else {}))

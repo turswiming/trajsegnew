@@ -25,14 +25,17 @@ def hat(omega: Tensor) -> Tensor:
 def so3_exp(omega: Tensor) -> Tensor:
     """Rodrigues exponential map from so(3) `[..., 3]` to SO(3) `[..., 3, 3]`.
 
-    Uses 4th-order Taylor expansion near theta = 0 to avoid 0/0 singularities.
+    Uses 4th-order Taylor expansion for theta < 1e-2 rad (error < 1e-11, avoiding FP32
+    cancellation in 1 - cos(theta)) and half-angle formula 2*sin^2(theta/2)/theta^2 outside.
     """
     theta_sq = (omega * omega).sum(dim=-1, keepdim=True).unsqueeze(-1)  # [..., 1, 1]
-    theta = torch.sqrt(theta_sq.clamp_min(1e-16))
-    small = theta_sq < 1e-8
+    small = theta_sq < 1e-4
+    safe_theta_sq = torch.where(small, torch.ones_like(theta_sq), theta_sq)
+    safe_theta = torch.sqrt(safe_theta_sq)
 
-    a_exact = torch.sin(theta) / theta
-    b_exact = (1.0 - torch.cos(theta)) / theta_sq.clamp_min(1e-16)
+    a_exact = torch.sin(safe_theta) / safe_theta
+    half_sin = torch.sin(0.5 * safe_theta)
+    b_exact = (2.0 * half_sin * half_sin) / safe_theta_sq
 
     a_taylor = 1.0 - theta_sq / 6.0 + (theta_sq * theta_sq) / 120.0
     b_taylor = 0.5 - theta_sq / 24.0 + (theta_sq * theta_sq) / 720.0
@@ -56,12 +59,14 @@ def se3_exp(xi: Tensor) -> tuple[Tensor, Tensor]:
     upsilon = xi[..., 3:]
 
     theta_sq = (omega * omega).sum(dim=-1, keepdim=True).unsqueeze(-1)
-    theta = torch.sqrt(theta_sq.clamp_min(1e-16))
-    small = theta_sq < 1e-8
+    small = theta_sq < 1e-4
+    safe_theta_sq = torch.where(small, torch.ones_like(theta_sq), theta_sq)
+    safe_theta = torch.sqrt(safe_theta_sq)
 
-    a_exact = torch.sin(theta) / theta
-    b_exact = (1.0 - torch.cos(theta)) / theta_sq.clamp_min(1e-16)
-    c_exact = (theta - torch.sin(theta)) / (theta_sq * theta).clamp_min(1e-24)
+    a_exact = torch.sin(safe_theta) / safe_theta
+    half_sin = torch.sin(0.5 * safe_theta)
+    b_exact = (2.0 * half_sin * half_sin) / safe_theta_sq
+    c_exact = (safe_theta - torch.sin(safe_theta)) / (safe_theta_sq * safe_theta)
 
     a_taylor = 1.0 - theta_sq / 6.0 + (theta_sq * theta_sq) / 120.0
     b_taylor = 0.5 - theta_sq / 24.0 + (theta_sq * theta_sq) / 720.0
@@ -112,35 +117,44 @@ def weighted_kabsch_se3(
     device = p.device
     num_slots = weights.shape[0]
 
-    # Run 3x3 SVD in float64 for rock-solid orthogonality and determinant sign.
-    p64 = p.to(torch.float64)
-    q64 = q.to(torch.float64)
-    w64 = weights.to(torch.float64).clamp_min(0.0)
+    # Compute weighted means & 3x3 cross-covariance in FP32 via matmul (avoids 1/64 FP64 penalty
+    # on Ada/L4 GPUs and avoids materializing [K, N, 3] temporaries), then run tiny 3x3 SVD in FP64.
+    p32 = p.to(torch.float32)
+    q32 = q.to(torch.float32)
+    w32 = weights.to(torch.float32).clamp_min(0.0)
 
-    if p64.ndim == 2:
-        p64 = p64.unsqueeze(0).expand(num_slots, -1, -1)
-    if q64.ndim == 2:
-        q64 = q64.unsqueeze(0).expand(num_slots, -1, -1)
-
-    w_sum = w64.sum(dim=1, keepdim=True)  # [K, 1]
+    w_sum = w32.sum(dim=1, keepdim=True)  # [K, 1]
     valid_slot = w_sum.squeeze(-1) > min_weight  # [K]
-    w_norm = w64 / w_sum.clamp_min(min_weight)  # [K, N]
+    w_norm = w32 / w_sum.clamp_min(min_weight)  # [K, N]
 
-    p_mean = torch.einsum("kn,kni->ki", w_norm, p64)  # [K, 3]
-    q_mean = torch.einsum("kn,kni->ki", w_norm, q64)  # [K, 3]
+    if p32.ndim == 2 and q32.ndim == 2:
+        p_mean = w_norm @ p32  # [K, 3]
+        q_mean = w_norm @ q32  # [K, 3]
+        # Cross-covariance H = sum_i w_i (q_i - q_mean)(p_i - p_mean)^T = sum_i w_i q_i p_i^T - q_mean p_mean^T
+        qp_flat = (q32.unsqueeze(2) * p32.unsqueeze(1)).reshape(-1, 9)  # [N, 9]
+        cov = (w_norm @ qp_flat).view(num_slots, 3, 3) - q_mean.unsqueeze(2) * p_mean.unsqueeze(1)
+    else:
+        if p32.ndim == 2:
+            p32 = p32.unsqueeze(0).expand(num_slots, -1, -1)
+        if q32.ndim == 2:
+            q32 = q32.unsqueeze(0).expand(num_slots, -1, -1)
+        p_mean = torch.bmm(w_norm.unsqueeze(1), p32).squeeze(1)  # [K, 3]
+        q_mean = torch.bmm(w_norm.unsqueeze(1), q32).squeeze(1)  # [K, 3]
+        p_centered = p32 - p_mean.unsqueeze(1)
+        q_centered = q32 - q_mean.unsqueeze(1)
+        cov = torch.bmm((w_norm.unsqueeze(-1) * q_centered).transpose(1, 2), p_centered)
 
-    p_centered = p64 - p_mean.unsqueeze(1)  # [K, N, 3]
-    q_centered = q64 - q_mean.unsqueeze(1)  # [K, N, 3]
-
-    # Cross-covariance H = sum_i w_i * q_centered_i * p_centered_i^T  -> [K, 3, 3]
-    cov = torch.einsum("kn,kni,knj->kij", w_norm, q_centered, p_centered)
+    # Run 3x3 SVD in float64 (only K x 3 x 3 elements) for rock-solid orthogonality and det sign.
+    cov64 = cov.to(torch.float64)
+    p_mean64 = p_mean.to(torch.float64)
+    q_mean64 = q_mean.to(torch.float64)
 
     # Guard against non-finite entries
-    finite_cov = torch.isfinite(cov).all(dim=(-2, -1))
+    finite_cov = torch.isfinite(cov64).all(dim=(-2, -1))
     use_svd = valid_slot & finite_cov
     safe_cov = torch.where(
         use_svd.view(num_slots, 1, 1),
-        cov,
+        cov64,
         torch.eye(3, dtype=torch.float64, device=device).expand(num_slots, 3, 3),
     )
 
@@ -150,7 +164,7 @@ def weighted_kabsch_se3(
     diag = torch.ones((num_slots, 3), dtype=torch.float64, device=device)
     diag[:, 2] = torch.where(det_sign < 0, -1.0, 1.0)
     rot = u_mat @ (diag.unsqueeze(-1) * vh_mat)
-    trans = q_mean - torch.einsum("kij,kj->ki", rot, p_mean)
+    trans = q_mean64 - torch.einsum("kij,kj->ki", rot, p_mean64)
 
     # Fallback to pure translation / identity for empty or degenerate slots
     eye = torch.eye(3, dtype=torch.float64, device=device).expand(num_slots, 3, 3)
@@ -213,13 +227,12 @@ def _se3_gauss_newton_step(
     a = p_tilde
     a_sq = (a * a).sum(dim=-1)  # [K, N]
 
-    # Top-left 3x3 block: sum_i w_i (||a_i||^2 I - a_i a_i^T)
+    # Top-left 3x3 block: sum_i w_i (||a_i||^2 I - a_i a_i^T) using cuBLAS bmm
     eye3 = torch.eye(3, dtype=dtype, device=device).unsqueeze(0).expand(num_slots, 3, 3)
-    h_rr = (w_norm * a_sq).sum(dim=1).view(num_slots, 1, 1) * eye3 - torch.einsum(
-        "kn,kni,knj->kij", w_norm, a, a
-    )
+    w_a = w_norm.unsqueeze(-1) * a  # [K, N, 3]
+    h_rr = (w_norm * a_sq).sum(dim=1).view(num_slots, 1, 1) * eye3 - torch.bmm(w_a.transpose(1, 2), a)
     # Top-right 3x3 block: sum_i w_i [a_i]_x = [sum_i w_i a_i]_x
-    a_mean = torch.einsum("kn,kni->ki", w_norm, a)  # [K, 3]
+    a_mean = w_a.sum(dim=1)  # [K, 3]
     h_rt = hat(a_mean)  # [K, 3, 3]
     # Bottom-right 3x3 block: (sum_i w_i) I_3
     w_norm_sum = w_norm.sum(dim=1).view(num_slots, 1, 1)
@@ -234,8 +247,8 @@ def _se3_gauss_newton_step(
     hessian = hessian + damping * eye6
 
     # Gradient g = sum_i w_i J_i^T r_i = [sum_i w_i (a_i x r_i), sum_i w_i r_i]
-    g_rot = torch.einsum("kn,kni->ki", w_norm, torch.linalg.cross(a, residual, dim=-1))
-    g_trans = torch.einsum("kn,kni->ki", w_norm, residual)
+    g_rot = torch.linalg.cross(w_a, residual, dim=-1).sum(dim=1)
+    g_trans = (w_norm.unsqueeze(-1) * residual).sum(dim=1)
     grad = torch.cat([g_rot, g_trans], dim=-1)  # [K, 6]
 
     # Solve H * delta_xi = -g in float64 for clean conditioning
