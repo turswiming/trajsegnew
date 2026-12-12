@@ -14,6 +14,8 @@ data:
   point_cloud_range: [-51.2, -51.2, -3.0, 51.2, 51.2, 4.2]
   train_split_quadrants: true
   val_split_quadrants: false
+  file_grouped_shuffle: true
+  file_group_size: 4
 
 model:
   type: "deltaflow_seg"
@@ -29,6 +31,8 @@ model:
 
 training:
   batch_size: 12
+  val_batch_size: 4
+  precision: "auto"  # "auto" uses bf16-mixed on Ampere/Ada/Hopper GPUs, else 32-true
   num_epochs: 30
   learning_rate: 6.0e-5
   weight_decay: 1.0e-4

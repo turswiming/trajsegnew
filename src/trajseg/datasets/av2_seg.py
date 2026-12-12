@@ -5,15 +5,108 @@ from __future__ import annotations
 import glob
 import os
 import pickle
-from collections.abc import Sequence
+import random
+from collections import OrderedDict
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 
 import h5py
 import numpy as np
 import torch
-from torch.utils.data import Dataset
+from torch.utils.data import Dataset, Sampler
 
 DEFAULT_POINT_CLOUD_RANGE = (-51.2, -51.2, -3.0, 51.2, 51.2, 4.2)
+
+
+class _H5HandleCache:
+    """Process-local LRU cache of read-only HDF5 file handles (fork-safe for DataLoader workers)."""
+
+    def __init__(self, max_open: int = 8) -> None:
+        self._max_open = max(1, int(max_open))
+        self._pid = os.getpid()
+        self._handles: OrderedDict[str, h5py.File] = OrderedDict()
+
+    def _reset_if_forked(self) -> None:
+        pid = os.getpid()
+        if pid != self._pid:
+            # Never touch parent HDF5 handles after fork; discard references cleanly.
+            self._handles = OrderedDict()
+            self._pid = pid
+
+    def get(self, file_path: str) -> h5py.File:
+        self._reset_if_forked()
+        hf = self._handles.get(file_path)
+        if hf is not None:
+            self._handles.move_to_end(file_path)
+            return hf
+        hf = h5py.File(file_path, "r")
+        self._handles[file_path] = hf
+        while len(self._handles) > self._max_open:
+            _, oldest = self._handles.popitem(last=False)
+            try:
+                oldest.close()
+            except Exception:
+                pass
+        return hf
+
+    def close(self) -> None:
+        for hf in self._handles.values():
+            try:
+                hf.close()
+            except Exception:
+                pass
+        self._handles.clear()
+
+    def __getstate__(self) -> dict[str, int]:
+        return {"_max_open": self._max_open}
+
+    def __setstate__(self, state: dict[str, int]) -> None:
+        self._max_open = state["_max_open"]
+        self._pid = os.getpid()
+        self._handles = OrderedDict()
+
+
+class FileGroupedShuffleSampler(Sampler[int]):
+    """Shuffles `.h5` file order per epoch and shuffles frames within small file groups.
+
+    Avoids random-access cache thrashing when reading hundreds of large `.h5` files
+    over networked/FUSE filesystems (such as Google Drive FUSE on Colab).
+    """
+
+    def __init__(
+        self,
+        items: Sequence[tuple[str, str]],
+        group_size: int = 4,
+        seed: int = 42,
+    ) -> None:
+        self.group_size = max(1, int(group_size))
+        self.seed = int(seed)
+        self._epoch = 0
+        self._length = len(items)
+
+        file_to_indices: OrderedDict[str, list[int]] = OrderedDict()
+        for idx, (file_path, _key) in enumerate(items):
+            file_to_indices.setdefault(file_path, []).append(idx)
+        self._file_groups: list[list[int]] = list(file_to_indices.values())
+
+    def __len__(self) -> int:
+        return self._length
+
+    def __iter__(self) -> Iterator[int]:
+        rng = random.Random(self.seed + self._epoch)
+        self._epoch += 1
+
+        file_order = list(range(len(self._file_groups)))
+        rng.shuffle(file_order)
+
+        indices: list[int] = []
+        for start in range(0, len(file_order), self.group_size):
+            chunk: list[int] = []
+            for file_idx in file_order[start : start + self.group_size]:
+                chunk.extend(self._file_groups[file_idx])
+            rng.shuffle(chunk)
+            indices.extend(chunk)
+        return iter(indices)
 
 
 def _select_quadrant_mask(points: np.ndarray, quadrant_idx: int) -> np.ndarray:
@@ -60,6 +153,20 @@ class SegTrainDataset(Dataset):
         self.split_quadrants = split_quadrants
         self.files = sorted(glob.glob(os.path.join(self.data_dir, "*_trajectories.h5")))
         self.items: list[tuple[str, str]] = []
+        self._h5_cache = _H5HandleCache(max_open=8)
+
+        index_file = os.path.join(self.data_dir, "index_train.pkl")
+        if os.path.exists(index_file):
+            with open(index_file, "rb") as f:
+                cached_items = pickle.load(f)
+            for fname, key in cached_items:
+                full_path = fname if os.path.isabs(fname) else os.path.join(self.data_dir, fname)
+                if os.path.exists(full_path):
+                    self.items.append((full_path, key))
+                    if max_samples is not None and len(self.items) >= max_samples:
+                        return
+            if self.items:
+                return
 
         for file_path in self.files:
             with h5py.File(file_path, "r") as hf:
@@ -68,23 +175,33 @@ class SegTrainDataset(Dataset):
                     if max_samples is not None and len(self.items) >= max_samples:
                         return
 
+        if max_samples is None and self.items and not os.path.exists(index_file):
+            try:
+                rel_items = [(os.path.basename(fp), key) for fp, key in self.items]
+                tmp_index = index_file + ".tmp"
+                with open(tmp_index, "wb") as f:
+                    pickle.dump(rel_items, f)
+                os.replace(tmp_index, index_file)
+            except OSError:
+                pass
+
     def __len__(self) -> int:
         return len(self.items)
 
     def __getitem__(self, idx: int) -> dict[str, torch.Tensor | int]:
         file_path, group_name = self.items[idx]
-        with h5py.File(file_path, "r") as hf:
-            group = hf[group_name]
-            points = group["SSL_trajectory_step_0"][:]
-            if "SSL_trajectory_step_1" in group:
-                flow = group["SSL_trajectory_step_1"][:] - points
-            else:
-                flow = np.zeros_like(points)
-            trajectory = (
-                group["SSL_long_term_trajectory"][:]
-                if "SSL_long_term_trajectory" in group
-                else None
-            )
+        hf = self._h5_cache.get(file_path)
+        group = hf[group_name]
+        points = group["SSL_trajectory_step_0"][:]
+        if "SSL_trajectory_step_1" in group:
+            flow = group["SSL_trajectory_step_1"][:] - points
+        else:
+            flow = np.zeros_like(points)
+        trajectory = (
+            group["SSL_long_term_trajectory"][:]
+            if "SSL_long_term_trajectory" in group
+            else None
+        )
 
         if self.split_quadrants:
             q_mask = _select_quadrant_mask(points, idx)
@@ -132,15 +249,18 @@ class SegValDataset(Dataset):
         self.point_cloud_range = tuple(float(v) for v in point_cloud_range)
         self.split_quadrants = split_quadrants
         self.items: list[tuple[str, str]] = []
+        self._h5_cache = _H5HandleCache(max_open=8)
 
         index_file = os.path.join(self.data_dir, "index_eval.pkl")
         if os.path.exists(index_file):
             with open(index_file, "rb") as f:
                 index_list = pickle.load(f)
             for stem, key in index_list:
-                self.items.append((os.path.join(self.data_dir, f"{stem}.h5"), key))
-                if max_samples is not None and len(self.items) >= max_samples:
-                    return
+                h5_path = os.path.join(self.data_dir, f"{stem}.h5")
+                if os.path.exists(h5_path):
+                    self.items.append((h5_path, key))
+                    if max_samples is not None and len(self.items) >= max_samples:
+                        return
         else:
             for file_path in sorted(glob.glob(os.path.join(self.data_dir, "*.h5"))):
                 with h5py.File(file_path, "r") as hf:
@@ -154,16 +274,16 @@ class SegValDataset(Dataset):
 
     def __getitem__(self, idx: int) -> dict[str, torch.Tensor | int]:
         file_path, group_name = self.items[idx]
-        with h5py.File(file_path, "r") as hf:
-            group = hf[group_name]
-            points = group["lidar"][:]
-            flow = group["flow"][:]
-            instance_label = group["instance_label"][:]
-            eval_mask = (
-                group["eval_mask"][:].reshape(-1).astype(bool)
-                if "eval_mask" in group
-                else np.ones(points.shape[0], dtype=bool)
-            )
+        hf = self._h5_cache.get(file_path)
+        group = hf[group_name]
+        points = group["lidar"][:]
+        flow = group["flow"][:]
+        instance_label = group["instance_label"][:]
+        eval_mask = (
+            group["eval_mask"][:].reshape(-1).astype(bool)
+            if "eval_mask" in group
+            else np.ones(points.shape[0], dtype=bool)
+        )
 
         if self.split_quadrants:
             q_mask = _select_quadrant_mask(points, idx)

@@ -15,6 +15,7 @@ from torch import Tensor
 from torch.utils.data import DataLoader, Subset
 
 from trajseg.datasets import (
+    FileGroupedShuffleSampler,
     SegTrainDataset,
     SegValDataset,
     SyntheticRigidSceneDataset,
@@ -165,13 +166,14 @@ class SegmentationLightningModule(L.LightningModule):
             metrics["trajectory"] = float((traj_w * traj_loss).detach().item())
 
         metrics["total"] = float(total_loss.detach().item())
+        metrics["active_slots"] = self._effective_slot_count(masks_list)
         for name, val in metrics.items():
             self.log(
                 f"train/{name}",
                 val,
                 on_step=True,
                 on_epoch=True,
-                prog_bar=(name in {"total", "flow_smooth"}),
+                prog_bar=(name in {"total", "flow_smooth", "active_slots"}),
                 batch_size=batch_size,
             )
         return total_loss
@@ -240,6 +242,13 @@ class SegmentationLightningModule(L.LightningModule):
             on_epoch=True,
             batch_size=batch_size,
         )
+        self.log(
+            "val/active_slots",
+            self._effective_slot_count(masks_list),
+            on_step=False,
+            on_epoch=True,
+            batch_size=batch_size,
+        )
         avg_miou = sum(miou_values) / len(miou_values) if miou_values else None
         if avg_miou is not None:
             self.log(
@@ -252,6 +261,20 @@ class SegmentationLightningModule(L.LightningModule):
             )
 
         return {"val_loss": float(flow_loss.detach().item()), "miou": avg_miou}
+
+    @staticmethod
+    def _effective_slot_count(masks_list: list[Tensor]) -> float:
+        """Compute batch-mean effective slot count exp(H(p_bar)) to monitor slot collapse."""
+        vals: list[float] = []
+        with torch.no_grad():
+            for mask in masks_list:
+                if mask.ndim != 2 or mask.shape[1] == 0:
+                    continue
+                marginal = mask.float().clamp(0.0, 1.0).mean(dim=1)
+                marginal = marginal / marginal.sum().clamp_min(1e-8)
+                ent = -(marginal * torch.log(marginal.clamp_min(1e-8))).sum()
+                vals.append(float(torch.exp(ent).item()))
+        return sum(vals) / len(vals) if vals else 0.0
 
     @staticmethod
     def _to_gt_onehot(instance_label: Tensor) -> Tensor | None:
@@ -374,21 +397,41 @@ class SegmentationDataModule(L.LightningDataModule):
             self.val_dataset = Subset(self.train_dataset, indices[: min(len(indices), 200)])
 
     def train_dataloader(self) -> DataLoader:
+        num_workers = int(self.config.training.num_workers)
+        use_grouped = bool(self.config.data.get("file_grouped_shuffle", True))
+        group_size = int(self.config.data.get("file_group_size", 4))
+        sampler = None
+        shuffle = True
+        if use_grouped and isinstance(self.train_dataset, SegTrainDataset) and self.train_dataset.items:
+            sampler = FileGroupedShuffleSampler(
+                self.train_dataset.items,
+                group_size=group_size,
+                seed=int(self.config.get("seed", 42)),
+            )
+            shuffle = False
+
         return DataLoader(
             self.train_dataset,
             batch_size=int(self.config.training.batch_size),
-            shuffle=True,
-            num_workers=int(self.config.training.num_workers),
+            shuffle=shuffle,
+            sampler=sampler,
+            num_workers=num_workers,
+            persistent_workers=(num_workers > 0),
             pin_memory=False,
             collate_fn=collate_point_batch,
         )
 
     def val_dataloader(self) -> DataLoader:
+        num_workers = int(self.config.training.num_workers)
+        val_batch_size = int(
+            self.config.training.get("val_batch_size", min(int(self.config.training.batch_size), 4))
+        )
         return DataLoader(
             self.val_dataset,
-            batch_size=int(self.config.training.batch_size),
+            batch_size=max(1, val_batch_size),
             shuffle=False,
-            num_workers=int(self.config.training.num_workers),
+            num_workers=num_workers,
+            persistent_workers=(num_workers > 0),
             pin_memory=False,
             collate_fn=collate_point_batch,
         )

@@ -95,57 +95,63 @@ class FlowSmoothLoss(nn.Module):
         if pts.shape[0] < 4:
             return mask_probs.sum() * 0.0
 
-        # Uniform subsampling for speed (applied consistently to pts, mask, flow)
-        if self.downsample_ratio > 1 and pts.shape[0] > self.downsample_ratio * 4:
-            pts = pts[:: self.downsample_ratio]
-            mask_probs = mask_probs[:, :: self.downsample_ratio]
-            flow = flow[:: self.downsample_ratio]
+        # Run SE(3) manifold optimization and Huber residuals in full precision even under bf16-mixed.
+        with torch.amp.autocast(device_type=device.type, enabled=False):
+            pts = pts.float()
+            mask_probs = mask_probs.float()
+            flow = flow.float()
 
-        target_pts = pts + flow  # True metric target positions q = p + f (meters)
+            # Uniform subsampling for speed (applied consistently to pts, mask, flow)
+            if self.downsample_ratio > 1 and pts.shape[0] > self.downsample_ratio * 4:
+                pts = pts[:: self.downsample_ratio]
+                mask_probs = mask_probs[:, :: self.downsample_ratio]
+                flow = flow[:: self.downsample_ratio]
 
-        with torch.no_grad():
-            point_importance = self._compute_point_importance(pts, target_pts)  # [N]
+            target_pts = pts + flow  # True metric target positions q = p + f (meters)
 
-        # Clamp mask probabilities safely to [0, 1] without any sqrt() singularity
-        probs = mask_probs.clamp(min=0.0, max=1.0)  # [K, N]
-        slot_weights = probs * point_importance.unsqueeze(0)  # [K, N]
+            with torch.no_grad():
+                point_importance = self._compute_point_importance(pts, target_pts)  # [N]
 
-        # Vectorized SE(3) manifold optimization for all K slots in parallel
-        rot_k, trans_k = optimize_se3_irls(
-            p=pts,
-            q=target_pts,
-            weights=slot_weights,
-            num_iters=self.irls_iters,
-            huber_delta=self.huber_delta,
-            damping=self.damping,
-            differentiable_last_step=self.differentiable_gn_step,
-        )
+            # Clamp mask probabilities safely to [0, 1] without any sqrt() singularity
+            probs = mask_probs.clamp(min=0.0, max=1.0)  # [K, N]
+            slot_weights = probs * point_importance.unsqueeze(0)  # [K, N]
 
-        # Rigidly warped points [K, N, 3] -> Euclidean residual norms [K, N]
-        pred_target_k = apply_se3(rot_k, trans_k, pts)
-        residual_norm = torch.linalg.norm(
-            pred_target_k - target_pts.unsqueeze(0), dim=-1
-        )  # [K, N]
-        # Safe smooth norm around 0 for backward when differentiable_gn_step=True
-        if self.huber_delta > 0:
-            per_slot_energy = huber_loss_from_norm(residual_norm, delta=self.huber_delta)
-        else:
-            per_slot_energy = 0.5 * residual_norm * residual_norm
+            # Vectorized SE(3) manifold optimization for all K slots in parallel
+            rot_k, trans_k = optimize_se3_irls(
+                p=pts,
+                q=target_pts,
+                weights=slot_weights,
+                num_iters=self.irls_iters,
+                huber_delta=self.huber_delta,
+                damping=self.damping,
+                differentiable_last_step=self.differentiable_gn_step,
+            )
 
-        # Importance-weighted expected rigid residual across slots
-        weighted_energy = (slot_weights * per_slot_energy).sum()
-        rigid_loss = weighted_energy / point_importance.sum().clamp_min(1e-6)
+            # Rigidly warped points [K, N, 3] -> Euclidean residual norms [K, N]
+            pred_target_k = apply_se3(rot_k, trans_k, pts)
+            residual_norm = torch.linalg.norm(
+                pred_target_k - target_pts.unsqueeze(0), dim=-1
+            )  # [K, N]
+            # Safe smooth norm around 0 for backward when differentiable_gn_step=True
+            if self.huber_delta > 0:
+                per_slot_energy = huber_loss_from_norm(residual_norm, delta=self.huber_delta)
+            else:
+                per_slot_energy = 0.5 * residual_norm * residual_norm
 
-        # Hinged marginal slot-entropy regularizer: only activates if effective slots < min_effective_slots
-        if self.slot_entropy_weight > 0.0 and probs.shape[0] > 1:
-            marginal = slot_weights.sum(dim=1) / point_importance.sum().clamp_min(1e-6)  # [K]
-            marginal = marginal / marginal.sum().clamp_min(1e-6)
-            entropy = -(marginal * torch.log(marginal.clamp_min(1e-8))).sum()
-            target_entropy = math.log(min(self.min_effective_slots, float(probs.shape[0])))
-            collapse_penalty = torch.relu(target_entropy - entropy)
-            return rigid_loss + self.slot_entropy_weight * collapse_penalty
+            # Importance-weighted expected rigid residual across slots
+            weighted_energy = (slot_weights * per_slot_energy).sum()
+            rigid_loss = weighted_energy / point_importance.sum().clamp_min(1e-6)
 
-        return rigid_loss
+            # Hinged marginal slot-entropy regularizer: only activates if effective slots < min_effective_slots
+            if self.slot_entropy_weight > 0.0 and probs.shape[0] > 1:
+                marginal = slot_weights.sum(dim=1) / point_importance.sum().clamp_min(1e-6)  # [K]
+                marginal = marginal / marginal.sum().clamp_min(1e-6)
+                entropy = -(marginal * torch.log(marginal.clamp_min(1e-8))).sum()
+                target_entropy = math.log(min(self.min_effective_slots, float(probs.shape[0])))
+                collapse_penalty = torch.relu(target_entropy - entropy)
+                return rigid_loss + self.slot_entropy_weight * collapse_penalty
+
+            return rigid_loss
 
     def forward(
         self,

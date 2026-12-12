@@ -2,6 +2,7 @@
 
 from .av2_seg import (
     DEFAULT_POINT_CLOUD_RANGE,
+    FileGroupedShuffleSampler,
     SegTrainDataset,
     SegValDataset,
     SyntheticRigidSceneDataset,
@@ -9,6 +10,7 @@ from .av2_seg import (
 
 __all__ = [
     "DEFAULT_POINT_CLOUD_RANGE",
+    "FileGroupedShuffleSampler",
     "SegTrainDataset",
     "SegValDataset",
     "SyntheticRigidSceneDataset",
