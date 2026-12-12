@@ -67,6 +67,15 @@ def test_weighted_kabsch_and_irls_exact_recovery_with_outliers() -> None:
     assert torch.allclose(r_irls[0], r_gt0, atol=2e-2)
     assert torch.allclose(t_irls[0], t_gt0, atol=5e-2)
 
+    # Distant small object (0.2m pedestrian at 50m) must not suffer one-pass cancellation in FP32
+    small_obj = torch.randn(40, 3) * 0.15 + torch.tensor([50.0, -45.0, 0.5])
+    r_ped = so3_exp(torch.tensor([0.02, -0.03, 0.25]))
+    t_ped = torch.tensor([0.4, -0.3, 0.05])
+    q_ped = small_obj @ r_ped.T + t_ped
+    r_est, t_est = weighted_kabsch_se3(small_obj, q_ped, torch.ones(1, 40))
+    assert torch.allclose(r_est[0], r_ped, atol=1e-4)
+    assert torch.allclose(t_est[0], t_ped, atol=1e-3)
+
 
 def test_se3_manifold_rejects_degenerate_and_zero_weight_nans() -> None:
     # Degenerate geometries: empty slot, 1-point slot, collinear points, coplanar points, mirrored reflection

@@ -117,8 +117,10 @@ def weighted_kabsch_se3(
     device = p.device
     num_slots = weights.shape[0]
 
-    # Compute weighted means & 3x3 cross-covariance in FP32 via matmul (avoids 1/64 FP64 penalty
-    # on Ada/L4 GPUs and avoids materializing [K, N, 3] temporaries), then run tiny 3x3 SVD in FP64.
+    # Compute two-pass centered 3x3 cross-covariance in FP32 via cuBLAS bmm:
+    # - Avoids the 1/64 FP64 ALU penalty on Ada/L4 GPUs.
+    # - Avoids catastrophic cancellation of one-pass E[qp^T] - E[q]E[p]^T for small objects at 50m.
+    # - Runs the tiny [K, 3, 3] SVD in FP64 for rock-solid orthogonality and det(R) = +1.
     p32 = p.to(torch.float32)
     q32 = q.to(torch.float32)
     w32 = weights.to(torch.float32).clamp_min(0.0)
@@ -127,22 +129,21 @@ def weighted_kabsch_se3(
     valid_slot = w_sum.squeeze(-1) > min_weight  # [K]
     w_norm = w32 / w_sum.clamp_min(min_weight)  # [K, N]
 
-    if p32.ndim == 2 and q32.ndim == 2:
+    if p32.ndim == 2:
         p_mean = w_norm @ p32  # [K, 3]
-        q_mean = w_norm @ q32  # [K, 3]
-        # Cross-covariance H = sum_i w_i (q_i - q_mean)(p_i - p_mean)^T = sum_i w_i q_i p_i^T - q_mean p_mean^T
-        qp_flat = (q32.unsqueeze(2) * p32.unsqueeze(1)).reshape(-1, 9)  # [N, 9]
-        cov = (w_norm @ qp_flat).view(num_slots, 3, 3) - q_mean.unsqueeze(2) * p_mean.unsqueeze(1)
+        p_centered = p32.unsqueeze(0) - p_mean.unsqueeze(1)  # [K, N, 3]
     else:
-        if p32.ndim == 2:
-            p32 = p32.unsqueeze(0).expand(num_slots, -1, -1)
-        if q32.ndim == 2:
-            q32 = q32.unsqueeze(0).expand(num_slots, -1, -1)
         p_mean = torch.bmm(w_norm.unsqueeze(1), p32).squeeze(1)  # [K, 3]
-        q_mean = torch.bmm(w_norm.unsqueeze(1), q32).squeeze(1)  # [K, 3]
         p_centered = p32 - p_mean.unsqueeze(1)
+
+    if q32.ndim == 2:
+        q_mean = w_norm @ q32  # [K, 3]
+        q_centered = q32.unsqueeze(0) - q_mean.unsqueeze(1)  # [K, N, 3]
+    else:
+        q_mean = torch.bmm(w_norm.unsqueeze(1), q32).squeeze(1)  # [K, 3]
         q_centered = q32 - q_mean.unsqueeze(1)
-        cov = torch.bmm((w_norm.unsqueeze(-1) * q_centered).transpose(1, 2), p_centered)
+
+    cov = torch.bmm((w_norm.unsqueeze(-1) * q_centered).transpose(1, 2), p_centered)
 
     # Run 3x3 SVD in float64 (only K x 3 x 3 elements) for rock-solid orthogonality and det sign.
     cov64 = cov.to(torch.float64)
