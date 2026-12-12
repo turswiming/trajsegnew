@@ -1,0 +1,54 @@
+[build-system]
+requires = ["hatchling>=1.21.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "trajseg"
+version = "0.2.0"
+description = "Self-supervised 3D point cloud instance segmentation from scene flow and SE(3) rigid motion"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+    "torch>=2.1.0",
+    "numpy>=1.24.0",
+    "scipy>=1.10.0",
+    "h5py>=3.8.0",
+    "omegaconf>=2.3.0",
+    "lightning>=2.1.0",
+    "tensorboard>=2.14.0",
+    "tqdm>=4.65.0",
+    "matplotlib>=3.7.0",
+]
+
+[project.optional-dependencies]
+spconv = [
+    "spconv-cu120>=2.3.6; sys_platform == 'linux'",
+]
+dev = [
+    "pytest>=8.0.0",
+    "ruff>=0.6.0",
+]
+
+[project.scripts]
+trajseg-train = "trajseg.cli.train:cli_main"
+trajseg-eval = "trajseg.cli.eval:cli_main"
+trajseg-find-lr = "trajseg.cli.find_lr:cli_main"
+trajseg-analyze = "trajseg.cli.analyze:cli_main"
+trajseg-viz = "trajseg.cli.visualize:cli_main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/trajseg"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["E501"]
