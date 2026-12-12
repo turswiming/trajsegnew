@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import time
 from typing import Any
 
 import lightning as L
@@ -74,17 +75,70 @@ class SegmentationLightningModule(L.LightningModule):
             self.trajectory_loss_fn = None
 
         self._total_steps: int | None = None
+        self._last_batch_end_t: float | None = None
+        self._batch_start_t: float | None = None
 
     def on_fit_start(self) -> None:
         if self.trainer is not None and self.trainer.estimated_stepping_batches:
             self._total_steps = int(self.trainer.estimated_stepping_batches)
+        self._last_batch_end_t = time.perf_counter()
+
+    def on_train_batch_start(self, batch: Any, batch_idx: int) -> None:
+        del batch, batch_idx
+        now = time.perf_counter()
+        self._batch_start_t = now
+        if self._last_batch_end_t is not None:
+            data_ms = (now - self._last_batch_end_t) * 1000.0
+            self.log("perf/data_time_ms", data_ms, on_step=True, on_epoch=True, batch_size=1)
+
+    def on_train_batch_end(self, outputs: Any, batch: Any, batch_idx: int) -> None:
+        del outputs, batch_idx
+        now = time.perf_counter()
+        if self._batch_start_t is not None:
+            step_s = max(now - self._batch_start_t, 1e-6)
+            batch_size = len(batch["pc"])
+            self.log("perf/step_time_ms", step_s * 1000.0, on_step=True, on_epoch=True, batch_size=1)
+            self.log(
+                "perf/samples_per_sec",
+                batch_size / step_s,
+                on_step=True,
+                on_epoch=True,
+                batch_size=1,
+            )
+        if self.device.type == "cuda":
+            # Pure CPU-side allocator counter reads (zero CUDA synchronization).
+            self.log(
+                "perf/gpu_mem_allocated_gb",
+                torch.cuda.memory_allocated(self.device) / (1024**3),
+                on_step=True,
+                on_epoch=False,
+                batch_size=1,
+            )
+            self.log(
+                "perf/gpu_mem_reserved_gb",
+                torch.cuda.memory_reserved(self.device) / (1024**3),
+                on_step=True,
+                on_epoch=False,
+                batch_size=1,
+            )
+        self._last_batch_end_t = now
+
+    def on_before_optimizer_step(self, optimizer: Any) -> None:
+        del optimizer
+        if self.trainer is None or self.global_step % self.trainer.log_every_n_steps != 0:
+            return
+        grads = [p.grad for p in self.parameters() if p.grad is not None]
+        if grads:
+            norms = torch._foreach_norm(grads)
+            total_norm = torch.linalg.vector_norm(torch.stack(norms))
+            self.log("train/grad_norm", total_norm.detach(), on_step=True, on_epoch=False, batch_size=1)
 
     def forward(self, point_dict: dict[str, Tensor]) -> dict[str, Tensor]:
         return self.model(point_dict)
 
     def _unpack_batch(self, batch: dict[str, Any]) -> tuple[list[Tensor], list[Tensor]]:
-        pcs = [pc.to(self.device) for pc in batch["pc"]]
-        flows = [fl.to(self.device) for fl in batch["flow"]]
+        pcs = [pc.to(self.device, non_blocking=True) for pc in batch["pc"]]
+        flows = [fl.to(self.device, non_blocking=True) for fl in batch["flow"]]
         return pcs, flows
 
     @staticmethod
@@ -123,42 +177,84 @@ class SegmentationLightningModule(L.LightningModule):
         )
 
         total_loss = torch.tensor(0.0, device=self.device)
-        metrics: dict[str, float] = {}
 
         flow_w = float(self.config.loss.flow_smooth_weight)
         if flow_w > 0.0:
             flow_loss = self.flow_smooth_loss_fn(
                 pcs_list, masks_list, flows_list, valid_masks=valid_masks_list
             )
-            total_loss = total_loss + flow_w * flow_loss
-            metrics["flow_smooth"] = float((flow_w * flow_loss).detach().item())
+            weighted_flow = flow_w * flow_loss
+            total_loss = total_loss + weighted_flow
+            self.log(
+                "train/flow_smooth",
+                weighted_flow.detach(),
+                on_step=True,
+                on_epoch=True,
+                prog_bar=True,
+                batch_size=batch_size,
+            )
 
         ps_w = self._point_smooth_weight()
+        self.log("train/point_smooth_weight", ps_w, on_step=True, on_epoch=False, batch_size=1)
         if ps_w > 0.0:
             ps_loss = self.point_smooth_loss_fn(pcs_list, masks_list)
-            total_loss = total_loss + ps_w * ps_loss
-            metrics["point_smooth"] = float((ps_w * ps_loss).detach().item())
+            weighted_ps = ps_w * ps_loss
+            total_loss = total_loss + weighted_ps
+            self.log(
+                "train/point_smooth",
+                weighted_ps.detach(),
+                on_step=True,
+                on_epoch=True,
+                batch_size=batch_size,
+            )
 
         traj_w = float(self.config.loss.trajectory_weight)
         if self.trajectory_loss_fn is not None and traj_w > 0.0 and "multi_flows" in batch:
-            multi_flows = [mf.to(self.device) for mf in batch["multi_flows"]]
+            multi_flows = [mf.to(self.device, non_blocking=True) for mf in batch["multi_flows"]]
             traj_loss = self.trajectory_loss_fn(
                 pcs_list, masks_list, multi_flows, valid_masks=valid_masks_list
             )
-            total_loss = total_loss + traj_w * traj_loss
-            metrics["trajectory"] = float((traj_w * traj_loss).detach().item())
-
-        metrics["total"] = float(total_loss.detach().item())
-        metrics["active_slots"] = self._effective_slot_count(masks_list)
-        for name, val in metrics.items():
+            weighted_traj = traj_w * traj_loss
+            total_loss = total_loss + weighted_traj
             self.log(
-                f"train/{name}",
-                val,
+                "train/trajectory",
+                weighted_traj.detach(),
                 on_step=True,
                 on_epoch=True,
-                prog_bar=(name in {"total", "flow_smooth", "active_slots"}),
                 batch_size=batch_size,
             )
+
+        self.log(
+            "train/total",
+            total_loss.detach(),
+            on_step=True,
+            on_epoch=True,
+            prog_bar=True,
+            batch_size=batch_size,
+        )
+
+        # Async GPU-tensor health & data-flow stats (zero .item() / CPU-GPU sync)
+        total_pts = int(outputs["valid_point_mask"].numel())
+        self.log("data/points_per_batch", float(total_pts), on_step=True, on_epoch=True, batch_size=1)
+        if total_pts > 0:
+            self.log(
+                "data/valid_point_ratio",
+                outputs["valid_point_mask"].float().mean(),
+                on_step=True,
+                on_epoch=True,
+                batch_size=batch_size,
+            )
+        active_slots, max_slot_share, mask_conf = self._mask_health_tensors(masks_list)
+        self.log(
+            "train/active_slots",
+            active_slots,
+            on_step=True,
+            on_epoch=True,
+            prog_bar=True,
+            batch_size=batch_size,
+        )
+        self.log("train/max_slot_share", max_slot_share, on_step=True, on_epoch=True, batch_size=batch_size)
+        self.log("train/mask_confidence", mask_conf, on_step=True, on_epoch=True, batch_size=batch_size)
         return total_loss
 
     def validation_step(self, batch: dict[str, Any], batch_idx: int) -> dict[str, float | None]:
@@ -226,9 +322,10 @@ class SegmentationLightningModule(L.LightningModule):
                 if breakdown["static"] is not None:
                     miou_static_values.append(breakdown["static"])
 
+        val_active_slots, val_max_share, val_conf = self._mask_health_tensors(masks_list)
         self.log(
             "val/flow_smooth_loss",
-            float(flow_loss.detach().item()),
+            flow_loss.detach(),
             on_step=False,
             on_epoch=True,
             prog_bar=True,
@@ -236,14 +333,28 @@ class SegmentationLightningModule(L.LightningModule):
         )
         self.log(
             "val/point_smooth_loss",
-            float(ps_loss.detach().item()),
+            ps_loss.detach(),
             on_step=False,
             on_epoch=True,
             batch_size=batch_size,
         )
         self.log(
             "val/active_slots",
-            self._effective_slot_count(masks_list),
+            val_active_slots,
+            on_step=False,
+            on_epoch=True,
+            batch_size=batch_size,
+        )
+        self.log(
+            "val/max_slot_share",
+            val_max_share,
+            on_step=False,
+            on_epoch=True,
+            batch_size=batch_size,
+        )
+        self.log(
+            "val/mask_confidence",
+            val_conf,
             on_step=False,
             on_epoch=True,
             batch_size=batch_size,
@@ -277,21 +388,34 @@ class SegmentationLightningModule(L.LightningModule):
                 batch_size=len(miou_static_values),
             )
 
-        return {"val_loss": float(flow_loss.detach().item()), "miou": avg_miou}
+        return {"val_loss": flow_loss.detach(), "miou": avg_miou}
 
     @staticmethod
-    def _effective_slot_count(masks_list: list[Tensor]) -> float:
-        """Compute batch-mean effective slot count exp(H(p_bar)) to monitor slot collapse."""
-        vals: list[float] = []
+    def _mask_health_tensors(masks_list: list[Tensor]) -> tuple[Tensor, Tensor, Tensor]:
+        """Compute async GPU-tensor mask stats `(active_slots, max_slot_share, mask_confidence)`."""
+        device = masks_list[0].device if masks_list else torch.device("cpu")
+        zero = torch.tensor(0.0, device=device)
+        ent_vals: list[Tensor] = []
+        max_share_vals: list[Tensor] = []
+        conf_vals: list[Tensor] = []
         with torch.no_grad():
             for mask in masks_list:
                 if mask.ndim != 2 or mask.shape[1] == 0:
                     continue
-                marginal = mask.float().clamp(0.0, 1.0).mean(dim=1)
+                probs = mask.float().clamp(0.0, 1.0)
+                marginal = probs.mean(dim=1)
                 marginal = marginal / marginal.sum().clamp_min(1e-8)
                 ent = -(marginal * torch.log(marginal.clamp_min(1e-8))).sum()
-                vals.append(float(torch.exp(ent).item()))
-        return sum(vals) / len(vals) if vals else 0.0
+                ent_vals.append(torch.exp(ent))
+                max_share_vals.append(marginal.max())
+                conf_vals.append(probs.max(dim=0).values.mean())
+        if not ent_vals:
+            return zero, zero, zero
+        return (
+            torch.stack(ent_vals).mean(),
+            torch.stack(max_share_vals).mean(),
+            torch.stack(conf_vals).mean(),
+        )
 
     @staticmethod
     def _to_gt_onehot(instance_label: Tensor) -> Tensor | None:
