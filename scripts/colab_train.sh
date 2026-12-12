@@ -7,6 +7,8 @@
 
 set -euo pipefail
 
+export PATH="${HOME}/.local/bin:${PATH}"
+
 SESSION="${1:-trajseg}"
 GPU="${2:-A100}"
 shift $(( $# >= 2 ? 2 : $# )) || true
@@ -15,7 +17,11 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TARBALL="/tmp/trajseg_sync.tar.gz"
 
 echo "[colab] Packing repository from ${REPO_ROOT}..."
-tar -czf "${TARBALL}" \
+TAR_EXTRA_FLAGS=()
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  TAR_EXTRA_FLAGS+=(--no-mac-metadata --no-xattrs)
+fi
+COPYFILE_DISABLE=1 tar ${TAR_EXTRA_FLAGS[@]+"${TAR_EXTRA_FLAGS[@]}"} -czf "${TARBALL}" \
   --exclude='.git' \
   --exclude='.venv' \
   --exclude='__pycache__' \
