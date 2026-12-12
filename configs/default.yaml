@@ -28,17 +28,17 @@ model:
   mask_temperature: 0.07
 
 training:
-  batch_size: 4
-  val_batch_size: 4
+  batch_size: 8
+  val_batch_size: 8
   precision: "bf16-mixed"  # "bf16-mixed", "16-mixed", or "32-true"
   num_epochs: 30
   learning_rate: 6.0e-5
   weight_decay: 1.0e-4
-  num_workers: 4
+  num_workers: 6
   gradient_clip_val: 1.0
-  gradient_accumulation_steps: 2  # Effective batch size = batch_size * gradient_accumulation_steps = 8
+  gradient_accumulation_steps: 1  # Effective batch size = batch_size * gradient_accumulation_steps = 8
   val_check_interval: 0.25
-  val_max_batches: 100
+  val_max_batches: 50
   log_every_n_steps: 10
   save_top_k: 2
   resume_checkpoint: null
@@ -51,7 +51,7 @@ training:
 loss:
   loss_level: "voxel"  # "voxel" (all losses on spatially uniform 0.2m voxels) or "point"
   flow_smooth_weight: 1.0
-  point_smooth_weight: 0.2
+  point_smooth_weight: 0.005
   trajectory_weight: 0.0
 
   flow_smooth:

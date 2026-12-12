@@ -280,8 +280,14 @@ def calculate_miou_breakdown(
     point_motion_mag: Tensor,
     motion_threshold: float = 0.05,
     min_points: int = 100,
+    background_gt_mask: Tensor | None = None,
 ) -> dict[str, float | None]:
-    """Compute overall, moving-instance, static-instance mIoU and Rand Index (OGC protocol)."""
+    """Compute overall, moving-instance, static-instance mIoU and Rand Index (OGC protocol).
+
+    When `background_gt_mask` (`[G]` bool) is provided, background rows participate in overall
+    OGC `all` mIoU and `ri` (matching official OGC Waymo/KITTI protocol), while `moving` and
+    `static` report foreground-instance breakdown (so `static` reflects parked objects, not road).
+    """
     res = _compute_ogc_clustering_metrics(pred_mask, gt_mask, min_points=min_points)
     if res is None:
         return {"all": None, "moving": None, "static": None, "ri": None}
@@ -290,8 +296,18 @@ def calculate_miou_breakdown(
     n_common = gt_binary.shape[1]
     motion = point_motion_mag[:n_common].float()
 
+    gt_sizes_all = (gt_mask[:, :n_common] > 0.5).sum(dim=1)
+    valid_gt_mask = gt_sizes_all >= float(min_points)
+    if background_gt_mask is not None:
+        is_bg = background_gt_mask.to(device=gt_binary.device, dtype=torch.bool)[valid_gt_mask]
+    else:
+        is_bg = torch.zeros(gt_binary.shape[0], dtype=torch.bool, device=gt_binary.device)
+    is_fg = ~is_bg
+
     is_moving = torch.zeros(gt_binary.shape[0], dtype=torch.bool, device=gt_binary.device)
     for g in range(gt_binary.shape[0]):
+        if is_bg[g]:
+            continue
         pts_motion = motion[gt_binary[g] > 0.5]
         if pts_motion.numel() > 0:
             is_moving[g] = torch.median(pts_motion) >= motion_threshold
@@ -304,27 +320,31 @@ def calculate_miou_breakdown(
 
     return {
         "all": _safe_mean(matched_ious),
-        "moving": _safe_mean(matched_ious[is_moving]),
-        "static": _safe_mean(matched_ious[~is_moving]),
+        "moving": _safe_mean(matched_ious[is_fg & is_moving]),
+        "static": _safe_mean(matched_ious[is_fg & (~is_moving)]),
         "ri": rand_index,
     }
 
 
-def _to_gt_onehot(instance_label: Tensor) -> Tensor | None:
+def _to_gt_onehot(instance_label: Tensor) -> tuple[Tensor, Tensor] | None:
+    """Convert 1D instance IDs into `(gt_onehot [G, N], is_background [G])`.
+
+    Follows OGC Waymo/KITTI protocol: `-1` (road/buildings background in AV2) is kept as a valid
+    background segment (never ignored), while `>= 0` are foreground instance segments.
+    """
     if instance_label.ndim != 1:
-        return instance_label.float()
-    valid_mask = instance_label >= 0
-    if not valid_mask.any():
+        g_cnt = int(instance_label.shape[0])
+        return instance_label.float(), torch.zeros(g_cnt, dtype=torch.bool, device=instance_label.device)
+    if instance_label.numel() == 0:
         return None
-    unique_labels, remapped = torch.unique(instance_label[valid_mask], return_inverse=True)
-    num_instances = int(unique_labels.shape[0])
-    if num_instances == 0:
+
+    unique_labels, remapped = torch.unique(instance_label, sorted=True, return_inverse=True)
+    num_segments = int(unique_labels.shape[0])
+    if num_segments == 0:
         return None
-    full_remapped = torch.zeros_like(instance_label, dtype=torch.long)
-    full_remapped[valid_mask] = remapped.long()
-    gt_onehot = F.one_hot(full_remapped, num_classes=num_instances).permute(1, 0).float()
-    gt_onehot[:, ~valid_mask] = 0.0
-    return gt_onehot
+    gt_onehot = F.one_hot(remapped.long(), num_classes=num_segments).permute(1, 0).float()
+    is_background = unique_labels < 0
+    return gt_onehot, is_background
 
 
 @dataclass
@@ -392,9 +412,10 @@ class OGCEvalAccumulator:
                     inst_label = inst_label[ev] if inst_label.ndim == 1 else inst_label[:, ev]
                     ego_res = ego_res[ev]
 
-            gt_onehot = _to_gt_onehot(inst_label)
-            if gt_onehot is None:
+            gt_converted = _to_gt_onehot(inst_label)
+            if gt_converted is None:
                 continue
+            gt_onehot, is_bg_gt = gt_converted
 
             breakdown = calculate_miou_breakdown(
                 pred_mask_i,
@@ -402,6 +423,7 @@ class OGCEvalAccumulator:
                 point_motion_mag=ego_res,
                 motion_threshold=motion_threshold,
                 min_points=min_points,
+                background_gt_mask=is_bg_gt,
             )
             if breakdown["all"] is not None:
                 self.miou_all.append(breakdown["all"])
