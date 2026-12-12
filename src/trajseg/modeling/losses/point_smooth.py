@@ -130,13 +130,15 @@ class PointSmoothLoss(nn.Module):
         self,
         w_knn: float = 3.0,
         w_ball_q: float = 1.0,
-        max_points: int | None = 8192,
+        knn_backend: str = "chunked",
+        max_points: int | None = None,
         knn_loss_params: dict[str, Any] | None = None,
         ball_q_loss_params: dict[str, Any] | None = None,
     ) -> None:
         super().__init__()
         self.w_knn = float(w_knn)
         self.w_ball_q = float(w_ball_q)
+        self.knn_backend = str(knn_backend)
         self.max_points = int(max_points) if max_points is not None else None
         self.knn_loss = KnnLoss(**(dict(knn_loss_params) if knn_loss_params else {}))
         self.ball_q_loss = BallQLoss(**(dict(ball_q_loss_params) if ball_q_loss_params else {}))
@@ -164,7 +166,7 @@ class PointSmoothLoss(nn.Module):
             pc_b = pc_dev.unsqueeze(0)  # [1, M, 3]
             mask_b = mask_dev.permute(1, 0).unsqueeze(0)  # [1, M, K]
             # Single shared KNN pass serves both KnnLoss and BallQLoss (2x faster).
-            precomputed = knn_search(pc_b, k=k_max)
+            precomputed = knn_search(pc_b, k=k_max, backend=self.knn_backend)
 
             sample_loss = (
                 self.w_knn * self.knn_loss(pc_b, mask_b, precomputed=precomputed)

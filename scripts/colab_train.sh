@@ -65,7 +65,11 @@ colab ssh -s "${SESSION}" -- bash -lc '
         ;;
     esac
   fi
-  python3 -c "from trajseg.modeling.backbones import HAS_SPCONV; print(\"[colab] HAS_SPCONV:\", HAS_SPCONV)"
+  if ! python3 -c "import pykeops" >/dev/null 2>&1; then
+    echo "[colab] Installing pykeops for O(N)-memory exact GPU KNN..."
+    pip install -q pykeops
+  fi
+  python3 -c "from trajseg.modeling.backbones import HAS_SPCONV; from trajseg.math import HAS_PYKEOPS; print(\"[colab] HAS_SPCONV:\", HAS_SPCONV, \"HAS_PYKEOPS:\", HAS_PYKEOPS)"
 '
 
 echo "[colab] Running trajseg-train $* ..."

@@ -24,6 +24,7 @@ class LossComposer(nn.Module):
         self.point_smooth = PointSmoothLoss(
             w_knn=cfg.point_smooth.w_knn,
             w_ball_q=cfg.point_smooth.w_ball_q,
+            knn_backend=cfg.point_smooth.knn_backend,
             max_points=cfg.point_smooth.max_points,
             knn_loss_params=asdict(cfg.point_smooth.knn_loss_params),
             ball_q_loss_params=asdict(cfg.point_smooth.ball_q_loss_params),

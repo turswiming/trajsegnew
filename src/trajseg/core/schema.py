@@ -103,7 +103,8 @@ class NeighborLossConfig:
 class PointSmoothConfig:
     warmup_start_step: int = 500
     warmup_end_step: int = 2500
-    max_points: int | None = 8192
+    knn_backend: str = "keops"
+    max_points: int | None = None
     w_knn: float = 3.0
     w_ball_q: float = 1.0
     knn_loss_params: NeighborLossConfig = field(
@@ -112,6 +113,13 @@ class PointSmoothConfig:
     ball_q_loss_params: NeighborLossConfig = field(
         default_factory=lambda: NeighborLossConfig(k=16, radius=0.6, loss_norm=1)
     )
+
+    def validate(self) -> None:
+        if self.knn_backend not in {"keops", "chunked", "pytorch3d"}:
+            raise ValueError(
+                f"Unknown loss.point_smooth.knn_backend '{self.knn_backend}'. "
+                "Expected 'keops', 'chunked', or 'pytorch3d'."
+            )
 
 
 @dataclass
@@ -201,6 +209,7 @@ class ExperimentConfig:
         self.data.validate()
         self.model.validate()
         self.training.validate()
+        self.loss.point_smooth.validate()
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

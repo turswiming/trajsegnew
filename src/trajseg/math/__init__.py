@@ -4,7 +4,13 @@ No dependencies on configs, datasets, models, losses, or training frameworks.
 """
 
 from .ego_motion import compute_ego_residuals, estimate_ego_motion_se3
-from .neighborhood import HAS_PYTORCH3D, ball_query_search, gather_neighbors, knn_search
+from .neighborhood import (
+    HAS_PYKEOPS,
+    HAS_PYTORCH3D,
+    ball_query_search,
+    gather_neighbors,
+    knn_search,
+)
 from .se3 import (
     apply_se3,
     hat,
@@ -17,6 +23,7 @@ from .se3 import (
 from .voxelization import dynamic_scatter, dynamic_voxelize
 
 __all__ = [
+    "HAS_PYKEOPS",
     "HAS_PYTORCH3D",
     "apply_se3",
     "ball_query_search",

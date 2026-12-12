@@ -184,6 +184,7 @@ def test_lightning_synthetic_fit_and_validate() -> None:
             "training.num_epochs=1",
             "training.num_workers=0",
             "loss.flow_smooth.downsample_ratio=2",
+            "loss.point_smooth.knn_backend=chunked",
         ]
     )
     task = build_task(cfg)
