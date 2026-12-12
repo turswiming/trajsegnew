@@ -246,3 +246,49 @@ def test_flow_smooth_loss_fg_bg_balance_emphasizes_small_moving_car() -> None:
     assert torch.isfinite(l_static)
     l_static.backward()
     assert static_logits.grad is not None and torch.isfinite(static_logits.grad).all()
+
+
+def test_flow_smooth_loss_ego_anchor_slot0_prevents_road_hijacking() -> None:
+    """EXP003 unit test: ego_anchor_slot0 penalizes a mixed 50%-road+car slot and rewards clean split."""
+    torch.manual_seed(23)
+    bg = torch.randn(960, 3) * torch.tensor([15.0, 15.0, 0.1])
+    car = torch.randn(40, 3) * torch.tensor([1.0, 0.6, 0.5]) + torch.tensor([8.0, 2.0, 0.8])
+    pts = torch.cat([bg, car], dim=0)
+    flow = torch.cat([torch.zeros_like(bg), torch.tensor([0.8, 0.0, 0.0]).expand_as(car)], dim=0)
+
+    loss_fn = FlowSmoothLoss(
+        downsample_ratio=1,
+        fg_bg_balance=0.5,
+        ego_anchor_slot0=True,
+        unused_fg_margin=0.02,
+        slot_entropy_weight=0.0,
+        differentiable_gn_step=True,
+    )
+
+    # 1. Clean split: BG in slot 0, car in slot 1 -> near-zero loss
+    clean_logits = torch.full((4, pts.shape[0]), -20.0)
+    clean_logits[0, :960] = 20.0
+    clean_logits[1, 960:] = 20.0
+    l_clean = loss_fn([pts], [F.softmax(clean_logits, dim=0)], [flow])
+
+    # 2. Reward-hacking attempt: slot 1 grabs 50% of BG + entire car (like EXP002 Slot 27!)
+    cheat_logits = torch.full((4, pts.shape[0]), -20.0)
+    cheat_logits[0, :480] = 20.0
+    cheat_logits[1, 480:] = 20.0
+    l_cheat = loss_fn([pts], [F.softmax(cheat_logits, dim=0)], [flow])
+
+    # 3. 1-slot BG collapse: all points in slot 0
+    collapse_logits = torch.full((4, pts.shape[0]), -20.0)
+    collapse_logits[0, :] = 20.0
+    l_collapse = loss_fn([pts], [F.softmax(collapse_logits, dim=0)], [flow])
+
+    assert l_clean.item() < 1e-4
+    assert l_cheat.item() > 0.01  # Heavily penalized instead of rewarded!
+    assert l_collapse.item() > 0.02
+
+    # 4. Pure static scene: gradients push all points cleanly to slot 0 (no NaN, finite grad)
+    soft_logits = torch.randn(4, pts.shape[0], requires_grad=True)
+    l_stat = loss_fn([pts], [F.softmax(soft_logits, dim=0)], [torch.zeros_like(pts)])
+    assert torch.isfinite(l_stat)
+    l_stat.backward()
+    assert soft_logits.grad is not None and torch.isfinite(soft_logits.grad).all()

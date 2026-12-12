@@ -96,6 +96,8 @@ class FlowSmoothConfig:
     background_sample_weight: float = MISSING
     foreground_boost: float = MISSING
     fg_bg_balance: float | None = MISSING
+    ego_anchor_slot0: bool = MISSING
+    unused_fg_margin: float = MISSING
     slot_entropy_weight: float = MISSING
     min_effective_slots: float = MISSING
     differentiable_gn_step: bool = MISSING

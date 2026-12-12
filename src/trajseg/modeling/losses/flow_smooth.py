@@ -11,7 +11,7 @@ from torch import Tensor
 
 from trajseg.math import (
     apply_se3,
-    compute_ego_residuals,
+    estimate_ego_motion_se3,
     huber_loss_from_norm,
     optimize_se3_irls,
 )
@@ -32,6 +32,8 @@ class FlowSmoothLoss(nn.Module):
         background_sample_weight: float = 0.15,
         foreground_boost: float = 4.0,
         fg_bg_balance: float | None = None,
+        ego_anchor_slot0: bool = False,
+        unused_fg_margin: float = 0.02,
         slot_entropy_weight: float = 0.02,
         min_effective_slots: float = 2.0,
         differentiable_gn_step: bool = False,
@@ -47,26 +49,31 @@ class FlowSmoothLoss(nn.Module):
         self.background_sample_weight = float(background_sample_weight)
         self.foreground_boost = float(foreground_boost)
         self.fg_bg_balance = float(fg_bg_balance) if fg_bg_balance is not None else None
+        self.ego_anchor_slot0 = bool(ego_anchor_slot0)
+        self.unused_fg_margin = float(unused_fg_margin)
         self.slot_entropy_weight = float(slot_entropy_weight)
         self.min_effective_slots = float(min_effective_slots)
         self.differentiable_gn_step = bool(differentiable_gn_step)
 
-    def _compute_motion_weights(
+    def _compute_ego_and_motion_weights(
         self,
         pts: Tensor,
         flow: Tensor,
         valid_mask: Tensor | None = None,
-    ) -> tuple[Tensor, Tensor]:
-        """Return `(point_importance, dyn_prob)` both zeroed on invalid/non-finite points."""
-        ego_residual = compute_ego_residuals(
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        """Return `(r_ego, t_ego, point_importance, dyn_prob)` using purely self-supervised ego SE(3)."""
+        target_pts = pts + flow
+        r_ego, t_ego = estimate_ego_motion_se3(
             pts,
-            flow,
+            target_pts,
             num_iters=self.ego_irls_iters,
             huber_delta=self.ego_motion_threshold,
             damping=self.damping,
-            downsample_ratio=1,
+            downsample_ratio=4,
             valid_mask=valid_mask,
         )
+        ego_pred = apply_se3(r_ego.unsqueeze(0), t_ego.unsqueeze(0), pts)[0]
+        ego_residual = torch.linalg.norm(ego_pred - target_pts, dim=-1)
         # Strictly 0 for ego_residual <= threshold (eliminates static-road leakage across ~35k
         # stationary voxels), smoothly ramping to 1 over ~2 * ego_motion_temperature.
         excess = (ego_residual - self.ego_motion_threshold).clamp_min(0.0)
@@ -76,6 +83,18 @@ class FlowSmoothLoss(nn.Module):
             valid_f = valid_mask.to(importance.dtype)
             dyn_prob = dyn_prob * valid_f
             importance = importance * valid_f
+        return r_ego, t_ego, importance, dyn_prob
+
+    def _compute_motion_weights(
+        self,
+        pts: Tensor,
+        flow: Tensor,
+        valid_mask: Tensor | None = None,
+    ) -> tuple[Tensor, Tensor]:
+        """Return `(point_importance, dyn_prob)` both zeroed on invalid/non-finite points."""
+        _, _, importance, dyn_prob = self._compute_ego_and_motion_weights(
+            pts, flow, valid_mask=valid_mask
+        )
         return importance, dyn_prob
 
     def _single_sample_loss(
@@ -113,22 +132,40 @@ class FlowSmoothLoss(nn.Module):
 
             target_pts = pts + flow
             with torch.no_grad():
-                point_importance, dyn_prob = self._compute_motion_weights(
+                r_ego, t_ego, point_importance, dyn_prob = self._compute_ego_and_motion_weights(
                     pts, flow, valid_mask=finite_mask
                 )
 
             probs = mask_probs.clamp(min=0.0, max=1.0)
             slot_weights = probs * point_importance.unsqueeze(0)
 
-            rot_k, trans_k = optimize_se3_irls(
-                p=pts,
-                q=target_pts,
-                weights=slot_weights,
-                num_iters=self.irls_iters,
-                huber_delta=self.huber_delta,
-                damping=self.damping,
-                differentiable_last_step=self.differentiable_gn_step,
-            )
+            if self.ego_anchor_slot0 and probs.shape[0] > 1:
+                # Anchor slot 0 to the self-supervised static ego-motion SE(3), and fit foreground
+                # slots 1..K-1 strictly on dynamic points so a giant road-contaminated slot can
+                # never hijack a moving car's SE(3) (eliminates reward hacking).
+                fg_fit_weights = probs[1:] * dyn_prob.unsqueeze(0)
+                rot_fg, trans_fg = optimize_se3_irls(
+                    p=pts,
+                    q=target_pts,
+                    weights=fg_fit_weights,
+                    num_iters=self.irls_iters,
+                    huber_delta=self.huber_delta,
+                    damping=self.damping,
+                    differentiable_last_step=self.differentiable_gn_step,
+                )
+                rot_k = torch.cat([r_ego.unsqueeze(0), rot_fg], dim=0)
+                trans_k = torch.cat([t_ego.unsqueeze(0), trans_fg], dim=0)
+            else:
+                fg_fit_weights = None
+                rot_k, trans_k = optimize_se3_irls(
+                    p=pts,
+                    q=target_pts,
+                    weights=slot_weights,
+                    num_iters=self.irls_iters,
+                    huber_delta=self.huber_delta,
+                    damping=self.damping,
+                    differentiable_last_step=self.differentiable_gn_step,
+                )
 
             pred_target_k = apply_se3(rot_k, trans_k, pts)
             residual_norm = torch.linalg.norm(pred_target_k - target_pts.unsqueeze(0), dim=-1)
@@ -136,6 +173,17 @@ class FlowSmoothLoss(nn.Module):
                 per_slot_energy = huber_loss_from_norm(residual_norm, delta=self.huber_delta)
             else:
                 per_slot_energy = 0.5 * residual_norm * residual_norm
+
+            if fg_fit_weights is not None and self.unused_fg_margin > 0.0:
+                # Empty foreground slots fall back to (I, 0) in optimize_se3_irls; add a small
+                # margin so inactive foreground slots never accidentally steal static background.
+                unused_fg = fg_fit_weights.sum(dim=1, keepdim=True) <= 1e-2
+                fg_energy = torch.where(
+                    unused_fg,
+                    per_slot_energy[1:] + self.unused_fg_margin,
+                    per_slot_energy[1:],
+                )
+                per_slot_energy = torch.cat([per_slot_energy[:1], fg_energy], dim=0)
 
             if self.fg_bg_balance is not None:
                 # Balance dynamic foreground mean vs static background mean so 96% static road

@@ -65,7 +65,9 @@ loss:
     ego_motion_temperature: 0.02
     background_sample_weight: 0.15
     foreground_boost: 4.0
-    fg_bg_balance: null  # null = point-weighted mean (EXP001); float in (0,1) e.g. 0.75 = alpha*L_fg + (1-alpha)*L_bg (EXP003)
+    fg_bg_balance: null       # null = point-weighted mean (EXP001); float in (0,1) e.g. 0.5 = alpha*L_fg + (1-alpha)*L_bg
+    ego_anchor_slot0: false   # true = anchor slot 0 to self-supervised ego-motion SE(3), fit slots 1..K-1 on moving points (EXP003)
+    unused_fg_margin: 0.02    # residual margin added to empty foreground slots when ego_anchor_slot0=true so fallback (I,0) cannot steal BG
     slot_entropy_weight: 0.02
     min_effective_slots: 2.0
     differentiable_gn_step: false
