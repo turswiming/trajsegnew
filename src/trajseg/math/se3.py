@@ -220,52 +220,53 @@ def _se3_gauss_newton_step(
     w_sum = eff_w.sum(dim=1).clamp_min(min_weight)  # [K]
     w_norm = eff_w / w_sum.unsqueeze(1)  # [K, N]
 
-    # Build J = [-[p_tilde]_x, I_3] without materializing [K, N, 3, 6] via block algebra:
-    # Let a = p_tilde [K, N, 3], r = residual [K, N, 3].
-    # J_rot = -[a]_x => J_rot^T r = a x r, and J_rot^T J_rot = ||a||^2 I - a a^T
-    # J_trans = I_3  => J_trans^T r = r,   and J_trans^T J_trans = I_3
-    # J_rot^T J_trans = [a]_x
+    # Center the left-perturbation at each slot's own weighted centroid a_mean = sum_i w_i a_i:
+    # Let a_c = a - a_mean (so sum_i w_i a_c = 0). Then J = [-[a_c]_x, I_3] is EXACTLY
+    # block-diagonal: H_rt = [sum_i w_i a_c]_x = 0!
+    # Benefits:
+    # 1. Eliminates 50m^2 lever-arm catastrophic cancellation in H_rr for distant small objects.
+    # 2. Decouples rotation (well-conditioned 3x3 solve) from translation (closed-form division).
+    # 3. Makes Levenberg-Marquardt damping isotropic and independent of distance from ego.
     a = p_tilde
-    a_sq = (a * a).sum(dim=-1)  # [K, N]
+    a_mean = (w_norm.unsqueeze(-1) * a).sum(dim=1)  # [K, 3]
+    a_c = a - a_mean.unsqueeze(1)  # [K, N, 3]
+    a_c_sq = (a_c * a_c).sum(dim=-1)  # [K, N]
+    w_ac = w_norm.unsqueeze(-1) * a_c  # [K, N, 3]
 
-    # Top-left 3x3 block: sum_i w_i (||a_i||^2 I - a_i a_i^T) using cuBLAS bmm
     eye3 = torch.eye(3, dtype=dtype, device=device).unsqueeze(0).expand(num_slots, 3, 3)
-    w_a = w_norm.unsqueeze(-1) * a  # [K, N, 3]
-    h_rr = (w_norm * a_sq).sum(dim=1).view(num_slots, 1, 1) * eye3 - torch.bmm(w_a.transpose(1, 2), a)
-    # Top-right 3x3 block: sum_i w_i [a_i]_x = [sum_i w_i a_i]_x
-    a_mean = w_a.sum(dim=1)  # [K, 3]
-    h_rt = hat(a_mean)  # [K, 3, 3]
-    # Bottom-right 3x3 block: (sum_i w_i) I_3
-    w_norm_sum = w_norm.sum(dim=1).view(num_slots, 1, 1)
-    h_tt = w_norm_sum * eye3
+    h_rr = (w_norm * a_c_sq).sum(dim=1).view(num_slots, 1, 1) * eye3 - torch.bmm(
+        w_ac.transpose(1, 2), a_c
+    )
+    h_rr_damped = h_rr + damping * eye3
 
-    h_top = torch.cat([h_rr, h_rt], dim=-1)  # [K, 3, 6]
-    h_bot = torch.cat([h_rt.transpose(-1, -2), h_tt], dim=-1)  # [K, 3, 6]
-    hessian = torch.cat([h_top, h_bot], dim=-2)  # [K, 6, 6]
+    g_rot = torch.linalg.cross(w_ac, residual, dim=-1).sum(dim=1)  # [K, 3]
+    g_trans = (w_norm.unsqueeze(-1) * residual).sum(dim=1)  # [K, 3]
 
-    # Levenberg-Marquardt damping guarantees SPD linear system even for 0/1/collinear/coplanar points
-    eye6 = torch.eye(6, dtype=dtype, device=device).unsqueeze(0).expand(num_slots, 6, 6)
-    hessian = hessian + damping * eye6
+    # Solve 3x3 rotation system in float64; translation block is scalar diagonal (sum(w_norm) + lambda) I_3.
+    delta_omega = torch.linalg.solve(
+        h_rr_damped.to(torch.float64), -g_rot.to(torch.float64)
+    ).to(dtype)
+    w_norm_sum = w_norm.sum(dim=1, keepdim=True)  # [K, 1]
+    delta_t_local = -g_trans / (w_norm_sum + damping)  # [K, 3]
 
-    # Gradient g = sum_i w_i J_i^T r_i = [sum_i w_i (a_i x r_i), sum_i w_i r_i]
-    g_rot = torch.linalg.cross(w_a, residual, dim=-1).sum(dim=1)
-    g_trans = (w_norm.unsqueeze(-1) * residual).sum(dim=1)
-    grad = torch.cat([g_rot, g_trans], dim=-1)  # [K, 6]
-
-    # Solve H * delta_xi = -g in float64 for clean conditioning
-    delta_xi = torch.linalg.solve(hessian.to(torch.float64), -grad.to(torch.float64)).to(dtype)
-
-    # Zero out updates for empty slots and clamp step norm for trust-region stability
+    # Zero out updates for empty slots and clamp rotation step norm for trust-region stability
     active = (eff_w.sum(dim=1) > min_weight).unsqueeze(-1)
-    delta_xi = torch.where(active & torch.isfinite(delta_xi), delta_xi, torch.zeros_like(delta_xi))
+    delta_omega = torch.where(
+        active & torch.isfinite(delta_omega), delta_omega, torch.zeros_like(delta_omega)
+    )
+    delta_t_local = torch.where(
+        active & torch.isfinite(delta_t_local), delta_t_local, torch.zeros_like(delta_t_local)
+    )
 
-    rot_step_norm = torch.linalg.norm(delta_xi[:, :3], dim=-1, keepdim=True)
+    rot_step_norm = torch.linalg.norm(delta_omega, dim=-1, keepdim=True)
     rot_scale = torch.clamp(max_step_norm / rot_step_norm.clamp_min(1e-8), max=1.0)
-    delta_xi = torch.cat([delta_xi[:, :3] * rot_scale, delta_xi[:, 3:]], dim=-1)
+    delta_omega = delta_omega * rot_scale
 
-    d_rot, d_trans = se3_exp(delta_xi)
+    # Exact SE(3) retraction around centroid a_mean:
+    # a' = dR (a - a_mean) + a_mean + delta_t_local => R_new = dR R, t_new = dR (t - a_mean) + a_mean + delta_t_local
+    d_rot = so3_exp(delta_omega)
     new_rot = d_rot @ rot
-    new_trans = torch.einsum("kij,kj->ki", d_rot, trans) + d_trans
+    new_trans = torch.einsum("kij,kj->ki", d_rot, trans - a_mean) + a_mean + delta_t_local
     return new_rot, new_trans
 
 

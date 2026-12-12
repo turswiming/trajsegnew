@@ -152,29 +152,31 @@ class PointSmoothLoss(nn.Module):
         k_max = max(self.knn_loss.k, self.ball_q_loss.k)
         losses: list[Tensor] = []
 
-        for pc, mask in zip(pcs, masks, strict=True):
-            n_pts = pc.shape[0]
-            if n_pts == 0:
-                continue
+        # Run neighbor mask differences & 25k-voxel reductions in FP32 to avoid BF16 summation loss.
+        with torch.amp.autocast(device_type=device.type, enabled=False):
+            for pc, mask in zip(pcs, masks, strict=True):
+                n_pts = pc.shape[0]
+                if n_pts == 0:
+                    continue
 
-            pc_dev = pc.to(device)
-            mask_dev = mask.to(device)
-            if self.max_points is not None and n_pts > self.max_points:
-                perm = torch.randperm(n_pts, device=device)[: self.max_points]
-                pc_dev = pc_dev[perm]
-                mask_dev = mask_dev[:, perm]
+                pc_dev = pc.to(device=device, dtype=torch.float32)
+                mask_dev = mask.to(device=device, dtype=torch.float32)
+                if self.max_points is not None and n_pts > self.max_points:
+                    perm = torch.randperm(n_pts, device=device)[: self.max_points]
+                    pc_dev = pc_dev[perm]
+                    mask_dev = mask_dev[:, perm]
 
-            pc_b = pc_dev.unsqueeze(0)  # [1, M, 3]
-            mask_b = mask_dev.permute(1, 0).unsqueeze(0)  # [1, M, K]
-            # Single shared KNN pass serves both KnnLoss and BallQLoss (2x faster).
-            precomputed = knn_search(pc_b, k=k_max, backend=self.knn_backend)
+                pc_b = pc_dev.unsqueeze(0)  # [1, M, 3]
+                mask_b = mask_dev.permute(1, 0).unsqueeze(0)  # [1, M, K]
+                # Single shared KNN pass serves both KnnLoss and BallQLoss (2x faster).
+                precomputed = knn_search(pc_b, k=k_max, backend=self.knn_backend)
 
-            sample_loss = (
-                self.w_knn * self.knn_loss(pc_b, mask_b, precomputed=precomputed)
-                + self.w_ball_q * self.ball_q_loss(pc_b, mask_b, precomputed=precomputed)
-            )
-            losses.append(sample_loss)
+                sample_loss = (
+                    self.w_knn * self.knn_loss(pc_b, mask_b, precomputed=precomputed)
+                    + self.w_ball_q * self.ball_q_loss(pc_b, mask_b, precomputed=precomputed)
+                )
+                losses.append(sample_loss)
 
-        if not losses:
-            return torch.tensor(0.0, device=device)
-        return torch.stack(losses).mean()
+            if not losses:
+                return torch.tensor(0.0, device=device, dtype=torch.float32)
+            return torch.stack(losses).mean()

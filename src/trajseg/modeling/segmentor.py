@@ -224,51 +224,57 @@ class DeltaFlowSeg(nn.Module):
             )
 
         # 4. Compute per-voxel masks (for uniform voxel losses) & upsample to full-resolution points
+        # Run final cosine projection & softmax in FP32 so probabilities/logits avoid 7-bit BF16 quantization.
         num_slots = slot_proj.shape[2]
-        logit_dtype = slot_proj.dtype
         out_logits: list[Tensor] = []
         out_probs: list[Tensor] = []
         out_valid: list[Tensor] = []
         out_voxel_probs: list[Tensor] = []
 
-        for b in range(batch_size):
-            n_orig = pc_list[b].shape[0]
-            full_logits = torch.zeros((num_slots, n_orig), dtype=logit_dtype, device=device)
-            valid_mask = torch.zeros((n_orig,), dtype=torch.bool, device=device)
-            p2v = point_to_voxel_list[b]
-            valid_idx = valid_point_idxes_list[b]
+        with torch.amp.autocast(device_type=device.type, enabled=False):
+            slot_proj_f32 = slot_proj.float()
+            for b in range(batch_size):
+                n_orig = pc_list[b].shape[0]
+                full_logits = torch.zeros((num_slots, n_orig), dtype=torch.float32, device=device)
+                valid_mask = torch.zeros((n_orig,), dtype=torch.bool, device=device)
+                p2v = point_to_voxel_list[b]
+                valid_idx = valid_point_idxes_list[b]
 
-            slot_norm = F.normalize(slot_proj[b], dim=0, eps=1e-6)  # [C_mask, K]
-            if self.query_level == "voxel":
-                v_feats = voxel_feats_per_sample[b]
-                if v_feats.shape[0] > 0:
-                    v_norm = F.normalize(v_feats.to(logit_dtype), dim=1, eps=1e-6)
-                    v_logits = torch.einsum("ck,vc->kv", slot_norm, v_norm) / self.mask_temperature
-                    v_probs = F.softmax(v_logits, dim=0)
-                    # Upsample exact voxel logits to every original valid point
-                    full_logits[:, valid_idx] = v_logits[:, p2v]
-                    valid_mask[valid_idx] = True
+                slot_norm = F.normalize(slot_proj_f32[b], dim=0, eps=1e-6)  # [C_mask, K]
+                if self.query_level == "voxel":
+                    v_feats = voxel_feats_per_sample[b]
+                    if v_feats.shape[0] > 0:
+                        v_norm = F.normalize(v_feats.float(), dim=1, eps=1e-6)
+                        v_logits = (
+                            torch.einsum("ck,vc->kv", slot_norm, v_norm) / self.mask_temperature
+                        )
+                        v_probs = F.softmax(v_logits, dim=0)
+                        # Upsample exact voxel logits to every original valid point
+                        full_logits[:, valid_idx] = v_logits[:, p2v]
+                        valid_mask[valid_idx] = True
+                    else:
+                        v_probs = torch.empty((num_slots, 0), dtype=torch.float32, device=device)
+                    out_voxel_probs.append(v_probs)
                 else:
-                    v_probs = torch.empty((num_slots, 0), dtype=logit_dtype, device=device)
-                out_voxel_probs.append(v_probs)
-            else:
-                comb_b = point_features_list[b]
-                if comb_b.shape[0] > 0:
-                    f_norm = F.normalize(comb_b.to(logit_dtype), dim=1, eps=1e-6)
-                    p_logits = torch.einsum("ck,nc->kn", slot_norm, f_norm) / self.mask_temperature
-                    full_logits[:, valid_idx] = p_logits
-                    valid_mask[valid_idx] = True
-                    p_probs = F.softmax(p_logits, dim=0)
-                    v_probs = _scatter_mean_by_index(
-                        p_probs.transpose(0, 1), p2v, voxel_counts[b]
-                    ).transpose(0, 1)
-                else:
-                    v_probs = torch.empty((num_slots, 0), dtype=logit_dtype, device=device)
-                out_voxel_probs.append(v_probs)
+                    comb_b = point_features_list[b]
+                    if comb_b.shape[0] > 0:
+                        f_norm = F.normalize(comb_b.float(), dim=1, eps=1e-6)
+                        p_logits = (
+                            torch.einsum("ck,nc->kn", slot_norm, f_norm) / self.mask_temperature
+                        )
+                        full_logits[:, valid_idx] = p_logits
+                        valid_mask[valid_idx] = True
+                        p_probs = F.softmax(p_logits, dim=0)
+                        v_probs = _scatter_mean_by_index(
+                            p_probs.transpose(0, 1), p2v, voxel_counts[b]
+                        ).transpose(0, 1)
+                    else:
+                        v_probs = torch.empty((num_slots, 0), dtype=torch.float32, device=device)
+                    out_voxel_probs.append(v_probs)
 
-            out_logits.append(full_logits)
-            out_probs.append(F.softmax(full_logits, dim=0))
-            out_valid.append(valid_mask)
+                out_logits.append(full_logits)
+                out_probs.append(F.softmax(full_logits, dim=0))
+                out_valid.append(valid_mask)
 
         return SegPrediction(
             mask_logits=out_logits,
