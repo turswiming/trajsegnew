@@ -1,5 +1,5 @@
 # Single Source of Truth configuration for trajseg.
-# Strict struct mode is enforced: unknown keys or typos raise ConfigKeyError immediately.
+# All schema fields in Python are `MISSING`: every value below is mandatory and strictly validated.
 
 seed: 42
 device: "cuda"  # "cuda" or "cpu" (fails fast if requested device is unavailable)
@@ -14,10 +14,11 @@ data:
   point_cloud_range: [-51.2, -51.2, -3.0, 51.2, 51.2, 4.2]
   file_grouped_shuffle: true
   file_group_size: 4
+  h5_cache_size: 8
 
 model:
   type: "deltaflow_seg"
-  backbone: "spconv"  # "spconv" (MinkUNet, fails fast if missing) or "fallback" (CPU tests only)
+  backbone: "spconv"    # "spconv" (MinkUNet, fails fast if missing) or "fallback" (CPU tests only)
   query_level: "voxel"  # "voxel" (spatially uniform voxel attention -> point projection) or "point"
   voxel_size: [0.2, 0.2, 0.2]
   planes: [16, 32, 64, 128, 256, 256, 128, 64, 32, 16]
@@ -29,7 +30,7 @@ model:
   mask_temperature: 0.07
 
 training:
-  batch_size: 8
+  batch_size: 4
   val_batch_size: 4
   precision: "bf16-mixed"  # "bf16-mixed", "16-mixed", or "32-true"
   num_epochs: 30
@@ -37,29 +38,32 @@ training:
   weight_decay: 1.0e-4
   num_workers: 4
   gradient_clip_val: 1.0
-  gradient_accumulation_steps: 1
+  gradient_accumulation_steps: 2  # Effective batch size = batch_size * gradient_accumulation_steps = 8
   val_check_interval: 0.25
   val_max_batches: 100
+  log_every_n_steps: 10
+  save_top_k: 2
   resume_checkpoint: null
   lr_scheduler:
     type: "cosine_warmup"  # "cosine_warmup" or "none"
     warmup_steps: 500
-    warmup_epochs: 0
+    warmup_epochs: 0.0
     min_lr_ratio: 1.0e-2
 
 loss:
-  loss_level: "voxel"  # "voxel" (run all losses on spatially uniform 0.2m voxels) or "point"
+  loss_level: "voxel"  # "voxel" (all losses on spatially uniform 0.2m voxels) or "point"
   flow_smooth_weight: 1.0
   point_smooth_weight: 0.2
   trajectory_weight: 0.0
 
   flow_smooth:
-    downsample_ratio: 1  # No subsampling needed on uniform 0.2m voxel grid
+    downsample_ratio: 1
     irls_iters: 3
     huber_delta: 0.08
     damping: 1.0e-3
     ego_irls_iters: 4
     ego_motion_threshold: 0.05
+    ego_motion_temperature: 0.02
     background_sample_weight: 0.15
     foreground_boost: 4.0
     slot_entropy_weight: 0.02
@@ -70,12 +74,12 @@ loss:
     warmup_start_step: 500
     warmup_end_step: 2500
     knn_backend: "keops"  # "keops" (O(N) VRAM exact GPU KNN), "chunked", or "pytorch3d"
-    max_points: null      # null = keep all points (no subsampling)
+    max_points: null      # null = keep all voxels/points (no subsampling)
     w_knn: 3.0
     w_ball_q: 1.0
     knn_loss_params:
       k: 8
-      radius: 0.3
+      radius: 0.36  # Covers full 3x3x3 26-neighborhood on 0.2m voxel grid (0.2 * sqrt(3) = 0.346m)
       loss_norm: 1
     ball_q_loss_params:
       k: 16
@@ -85,15 +89,23 @@ loss:
   trajectory:
     steps: [2, 4]        # Multi-step horizons (SSL_trajectory_step_t - step_0)
     step_decay: 0.7      # Weight decay per horizon to account for drift
-    downsample_ratio: 4
+    downsample_ratio: 1
     irls_iters: 3
     huber_delta: 0.12
     damping: 1.0e-3
     ego_irls_iters: 4
     ego_motion_threshold: 0.05
+    ego_motion_temperature: 0.02
     background_sample_weight: 0.15
     foreground_boost: 4.0
     differentiable_gn_step: false
+
+eval:
+  min_instance_points: 100
+  moving_threshold: 0.05
+  ego_irls_iters: 4
+  ego_damping: 1.0e-3
+  ego_downsample_ratio: 4
 
 paths:
   log_dir: "logs"

@@ -1,4 +1,8 @@
-"""Layer 2: Strongly-typed SSOT configuration schema with eager validation."""
+"""Layer 2: Strongly-typed SSOT configuration schema (zero duplicate defaults in Python).
+
+Every hyperparameter field defaults to `omegaconf.MISSING` so `configs/default.yaml`
+is the sole source of truth for default values.
+"""
 
 from __future__ import annotations
 
@@ -9,23 +13,22 @@ from pathlib import Path
 from typing import Any
 
 import torch
-from omegaconf import OmegaConf
+from omegaconf import MISSING, OmegaConf
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[3] / "configs" / "default.yaml"
 
 
 @dataclass
 class DataConfig:
-    train_dir: str = "data/av2_seg/seg_train"
-    val_dir: str = "data/av2_seg/seg_val"
-    max_train_samples: int | None = None
-    max_val_samples: int | None = None
-    num_segments: int = 32
-    point_cloud_range: list[float] = field(
-        default_factory=lambda: [-51.2, -51.2, -3.0, 51.2, 51.2, 4.2]
-    )
-    file_grouped_shuffle: bool = True
-    file_group_size: int = 4
+    train_dir: str = MISSING
+    val_dir: str = MISSING
+    max_train_samples: int | None = MISSING
+    max_val_samples: int | None = MISSING
+    num_segments: int = MISSING
+    point_cloud_range: list[float] = MISSING
+    file_grouped_shuffle: bool = MISSING
+    file_group_size: int = MISSING
+    h5_cache_size: int = MISSING
 
     def validate(self) -> None:
         if len(self.point_cloud_range) != 6:
@@ -39,21 +42,23 @@ class DataConfig:
             raise ValueError(f"data.num_segments must be >= 2, got {self.num_segments}")
         if self.file_group_size < 1:
             raise ValueError(f"data.file_group_size must be >= 1, got {self.file_group_size}")
+        if self.h5_cache_size < 1:
+            raise ValueError(f"data.h5_cache_size must be >= 1, got {self.h5_cache_size}")
 
 
 @dataclass
 class ModelConfig:
-    type: str = "deltaflow_seg"
-    backbone: str = "spconv"
-    query_level: str = "voxel"
-    voxel_size: list[float] = field(default_factory=lambda: [0.2, 0.2, 0.2])
-    planes: list[int] = field(default_factory=lambda: [16, 32, 64, 128, 256, 256, 128, 64, 32, 16])
-    num_layer: list[int] = field(default_factory=lambda: [2, 2, 2, 2, 2, 2, 2, 2, 2])
-    transformer_embed_dim: int = 256
-    n_transformer_layer: int = 2
-    transformer_n_head: int = 8
-    input_pos_enc: bool = True
-    mask_temperature: float = 0.07
+    type: str = MISSING
+    backbone: str = MISSING
+    query_level: str = MISSING
+    voxel_size: list[float] = MISSING
+    planes: list[int] = MISSING
+    num_layer: list[int] = MISSING
+    transformer_embed_dim: int = MISSING
+    n_transformer_layer: int = MISSING
+    transformer_n_head: int = MISSING
+    input_pos_enc: bool = MISSING
+    mask_temperature: float = MISSING
 
     def validate(self) -> None:
         if self.type != "deltaflow_seg":
@@ -82,40 +87,37 @@ class ModelConfig:
 
 @dataclass
 class FlowSmoothConfig:
-    downsample_ratio: int = 4
-    irls_iters: int = 3
-    huber_delta: float = 0.08
-    damping: float = 1e-3
-    ego_irls_iters: int = 4
-    ego_motion_threshold: float = 0.05
-    background_sample_weight: float = 0.15
-    foreground_boost: float = 4.0
-    slot_entropy_weight: float = 0.02
-    min_effective_slots: float = 2.0
-    differentiable_gn_step: bool = False
+    downsample_ratio: int = MISSING
+    irls_iters: int = MISSING
+    huber_delta: float = MISSING
+    damping: float = MISSING
+    ego_irls_iters: int = MISSING
+    ego_motion_threshold: float = MISSING
+    ego_motion_temperature: float = MISSING
+    background_sample_weight: float = MISSING
+    foreground_boost: float = MISSING
+    slot_entropy_weight: float = MISSING
+    min_effective_slots: float = MISSING
+    differentiable_gn_step: bool = MISSING
 
 
 @dataclass
 class NeighborLossConfig:
-    k: int = 8
-    radius: float = 0.3
-    loss_norm: int = 1
+    k: int = MISSING
+    radius: float = MISSING
+    loss_norm: int = MISSING
 
 
 @dataclass
 class PointSmoothConfig:
-    warmup_start_step: int = 500
-    warmup_end_step: int = 2500
-    knn_backend: str = "keops"
-    max_points: int | None = None
-    w_knn: float = 3.0
-    w_ball_q: float = 1.0
-    knn_loss_params: NeighborLossConfig = field(
-        default_factory=lambda: NeighborLossConfig(k=8, radius=0.3, loss_norm=1)
-    )
-    ball_q_loss_params: NeighborLossConfig = field(
-        default_factory=lambda: NeighborLossConfig(k=16, radius=0.6, loss_norm=1)
-    )
+    warmup_start_step: int = MISSING
+    warmup_end_step: int = MISSING
+    knn_backend: str = MISSING
+    max_points: int | None = MISSING
+    w_knn: float = MISSING
+    w_ball_q: float = MISSING
+    knn_loss_params: NeighborLossConfig = field(default_factory=NeighborLossConfig)
+    ball_q_loss_params: NeighborLossConfig = field(default_factory=NeighborLossConfig)
 
     def validate(self) -> None:
         if self.knn_backend not in {"keops", "chunked", "pytorch3d"}:
@@ -127,25 +129,26 @@ class PointSmoothConfig:
 
 @dataclass
 class TrajectoryConfig:
-    steps: list[int] = field(default_factory=lambda: [2, 4])
-    step_decay: float = 0.7
-    downsample_ratio: int = 4
-    irls_iters: int = 3
-    huber_delta: float = 0.12
-    damping: float = 1e-3
-    ego_irls_iters: int = 4
-    ego_motion_threshold: float = 0.05
-    background_sample_weight: float = 0.15
-    foreground_boost: float = 4.0
-    differentiable_gn_step: bool = False
+    steps: list[int] = MISSING
+    step_decay: float = MISSING
+    downsample_ratio: int = MISSING
+    irls_iters: int = MISSING
+    huber_delta: float = MISSING
+    damping: float = MISSING
+    ego_irls_iters: int = MISSING
+    ego_motion_threshold: float = MISSING
+    ego_motion_temperature: float = MISSING
+    background_sample_weight: float = MISSING
+    foreground_boost: float = MISSING
+    differentiable_gn_step: bool = MISSING
 
 
 @dataclass
 class LossConfig:
-    loss_level: str = "voxel"
-    flow_smooth_weight: float = 1.0
-    point_smooth_weight: float = 0.2
-    trajectory_weight: float = 0.0
+    loss_level: str = MISSING
+    flow_smooth_weight: float = MISSING
+    point_smooth_weight: float = MISSING
+    trajectory_weight: float = MISSING
     flow_smooth: FlowSmoothConfig = field(default_factory=FlowSmoothConfig)
     point_smooth: PointSmoothConfig = field(default_factory=PointSmoothConfig)
     trajectory: TrajectoryConfig = field(default_factory=TrajectoryConfig)
@@ -159,11 +162,20 @@ class LossConfig:
 
 
 @dataclass
+class EvalConfig:
+    min_instance_points: int = MISSING
+    moving_threshold: float = MISSING
+    ego_irls_iters: int = MISSING
+    ego_damping: float = MISSING
+    ego_downsample_ratio: int = MISSING
+
+
+@dataclass
 class LRSchedulerConfig:
-    type: str = "cosine_warmup"
-    warmup_steps: int = 500
-    warmup_epochs: float = 0.0
-    min_lr_ratio: float = 1e-2
+    type: str = MISSING
+    warmup_steps: int = MISSING
+    warmup_epochs: float = MISSING
+    min_lr_ratio: float = MISSING
 
     def validate(self) -> None:
         if self.type not in {"cosine_warmup", "none"}:
@@ -174,18 +186,20 @@ class LRSchedulerConfig:
 
 @dataclass
 class TrainingConfig:
-    batch_size: int = 8
-    val_batch_size: int = 4
-    precision: str = "bf16-mixed"
-    num_epochs: int = 30
-    learning_rate: float = 6e-5
-    weight_decay: float = 1e-4
-    num_workers: int = 4
-    gradient_clip_val: float = 1.0
-    gradient_accumulation_steps: int = 1
-    val_check_interval: float = 0.25
-    val_max_batches: int = 100
-    resume_checkpoint: str | None = None
+    batch_size: int = MISSING
+    val_batch_size: int = MISSING
+    precision: str = MISSING
+    num_epochs: int = MISSING
+    learning_rate: float = MISSING
+    weight_decay: float = MISSING
+    num_workers: int = MISSING
+    gradient_clip_val: float = MISSING
+    gradient_accumulation_steps: int = MISSING
+    val_check_interval: float = MISSING
+    val_max_batches: int = MISSING
+    log_every_n_steps: int = MISSING
+    save_top_k: int = MISSING
+    resume_checkpoint: str | None = MISSING
     lr_scheduler: LRSchedulerConfig = field(default_factory=LRSchedulerConfig)
 
     def validate(self) -> None:
@@ -195,23 +209,26 @@ class TrainingConfig:
             )
         if self.batch_size < 1 or self.val_batch_size < 1:
             raise ValueError("batch_size and val_batch_size must be >= 1.")
+        if self.log_every_n_steps < 1 or self.save_top_k < 1:
+            raise ValueError("log_every_n_steps and save_top_k must be >= 1.")
         self.lr_scheduler.validate()
 
 
 @dataclass
 class PathsConfig:
-    log_dir: str = "logs"
-    checkpoint_dir: str = "checkpoints"
+    log_dir: str = MISSING
+    checkpoint_dir: str = MISSING
 
 
 @dataclass
 class ExperimentConfig:
-    seed: int = 42
-    device: str = "cuda"
+    seed: int = MISSING
+    device: str = MISSING
     data: DataConfig = field(default_factory=DataConfig)
     model: ModelConfig = field(default_factory=ModelConfig)
     training: TrainingConfig = field(default_factory=TrainingConfig)
     loss: LossConfig = field(default_factory=LossConfig)
+    eval: EvalConfig = field(default_factory=EvalConfig)
     paths: PathsConfig = field(default_factory=PathsConfig)
 
     def validate(self) -> None:
@@ -269,6 +286,11 @@ def load_config(
             merged = OmegaConf.merge(merged, OmegaConf.load(user_path))
     if overrides:
         merged = OmegaConf.merge(merged, OmegaConf.from_dotlist(list(overrides)))
+
+    # Fail fast if any field in the schema is still MISSING
+    missing_keys = OmegaConf.missing_keys(merged)
+    if missing_keys:
+        raise ValueError(f"Missing mandatory config keys: {sorted(missing_keys)}")
 
     cfg = OmegaConf.to_object(merged)
     assert isinstance(cfg, ExperimentConfig)

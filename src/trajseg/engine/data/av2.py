@@ -38,13 +38,14 @@ class SegTrainDataset(Dataset):
         point_cloud_range: Sequence[float] = DEFAULT_POINT_CLOUD_RANGE,
         max_samples: int | None = None,
         trajectory_steps: Sequence[int] = (),
+        h5_cache_size: int = 8,
     ) -> None:
         self.data_dir = str(data_dir)
         self.point_cloud_range = tuple(float(v) for v in point_cloud_range)
         self.trajectory_steps = tuple(int(s) for s in trajectory_steps)
         self.files = sorted(glob.glob(os.path.join(self.data_dir, "*_trajectories.h5")))
         self.items: list[tuple[str, str]] = []
-        self._h5_cache = H5HandleCache(max_open=8)
+        self._h5_cache = H5HandleCache(max_open=h5_cache_size)
 
         index_file = os.path.join(self.data_dir, "index_train.pkl")
         if os.path.exists(index_file):
@@ -118,11 +119,12 @@ class SegValDataset(Dataset):
         data_dir: str | Path,
         point_cloud_range: Sequence[float] = DEFAULT_POINT_CLOUD_RANGE,
         max_samples: int | None = None,
+        h5_cache_size: int = 8,
     ) -> None:
         self.data_dir = str(data_dir)
         self.point_cloud_range = tuple(float(v) for v in point_cloud_range)
         self.items: list[tuple[str, str]] = []
-        self._h5_cache = H5HandleCache(max_open=8)
+        self._h5_cache = H5HandleCache(max_open=h5_cache_size)
 
         index_file = os.path.join(self.data_dir, "index_eval.pkl")
         if os.path.exists(index_file):

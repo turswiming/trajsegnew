@@ -102,14 +102,15 @@ class SegmentationTask(L.LightningModule):
         )
         self.log("val/point_smooth_loss", raw_ps, on_step=False, on_epoch=True, batch_size=bsz)
 
-        fs_cfg = self.config.loss.flow_smooth
+        ev_cfg = self.config.eval
         miou_dict = evaluate_batch_miou(
             pred,
             batch,
-            motion_threshold=fs_cfg.ego_motion_threshold,
-            ego_irls_iters=fs_cfg.ego_irls_iters,
-            ego_damping=fs_cfg.damping,
-            ego_downsample=fs_cfg.downsample_ratio,
+            motion_threshold=ev_cfg.moving_threshold,
+            ego_irls_iters=ev_cfg.ego_irls_iters,
+            ego_damping=ev_cfg.ego_damping,
+            ego_downsample=ev_cfg.ego_downsample_ratio,
+            min_points=ev_cfg.min_instance_points,
         )
         for key, log_name in (
             ("all", "val/miou"),

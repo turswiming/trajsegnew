@@ -58,6 +58,7 @@ class SegmentationDataModule(L.LightningDataModule):
                 point_cloud_range=data_cfg.point_cloud_range,
                 max_samples=data_cfg.max_train_samples,
                 trajectory_steps=traj_steps,
+                h5_cache_size=data_cfg.h5_cache_size,
             )
             if len(self.train_dataset) == 0:
                 raise FileNotFoundError(
@@ -68,6 +69,7 @@ class SegmentationDataModule(L.LightningDataModule):
             data_dir=data_cfg.val_dir,
             point_cloud_range=data_cfg.point_cloud_range,
             max_samples=data_cfg.max_val_samples,
+            h5_cache_size=data_cfg.h5_cache_size,
         )
         if len(self.val_dataset) == 0:
             raise FileNotFoundError(

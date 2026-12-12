@@ -70,7 +70,7 @@ def build_trainer(
         filename="best-loss-epoch{epoch:02d}-step{step}",
         monitor="val/flow_smooth_loss",
         mode="min",
-        save_top_k=2,
+        save_top_k=config.training.save_top_k,
         save_last=True,
         auto_insert_metric_name=False,
     )
@@ -79,7 +79,7 @@ def build_trainer(
         filename="best-miou-epoch{epoch:02d}-step{step}",
         monitor="val/miou",
         mode="max",
-        save_top_k=2,
+        save_top_k=config.training.save_top_k,
         save_last=False,
         auto_insert_metric_name=False,
     )
@@ -102,6 +102,6 @@ def build_trainer(
         accumulate_grad_batches=config.training.gradient_accumulation_steps,
         val_check_interval=config.training.val_check_interval,
         limit_val_batches=config.training.val_max_batches,
-        log_every_n_steps=10,
+        log_every_n_steps=config.training.log_every_n_steps,
     )
     return trainer, checkpoint_loss_cb, checkpoint_miou_cb

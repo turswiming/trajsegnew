@@ -3,6 +3,7 @@
 from .schema import (
     DEFAULT_CONFIG_PATH,
     DataConfig,
+    EvalConfig,
     ExperimentConfig,
     FlowSmoothConfig,
     LossConfig,
@@ -22,6 +23,7 @@ from .types import LossOutput, PointBatch, SegPrediction
 __all__ = [
     "DEFAULT_CONFIG_PATH",
     "DataConfig",
+    "EvalConfig",
     "ExperimentConfig",
     "FlowSmoothConfig",
     "LRSchedulerConfig",

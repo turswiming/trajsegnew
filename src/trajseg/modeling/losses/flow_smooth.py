@@ -28,6 +28,7 @@ class FlowSmoothLoss(nn.Module):
         damping: float = 1e-3,
         ego_irls_iters: int = 4,
         ego_motion_threshold: float = 0.05,
+        ego_motion_temperature: float = 0.02,
         background_sample_weight: float = 0.15,
         foreground_boost: float = 4.0,
         slot_entropy_weight: float = 0.02,
@@ -41,6 +42,7 @@ class FlowSmoothLoss(nn.Module):
         self.damping = float(damping)
         self.ego_irls_iters = max(1, int(ego_irls_iters))
         self.ego_motion_threshold = float(ego_motion_threshold)
+        self.ego_motion_temperature = float(ego_motion_temperature)
         self.background_sample_weight = float(background_sample_weight)
         self.foreground_boost = float(foreground_boost)
         self.slot_entropy_weight = float(slot_entropy_weight)
@@ -56,7 +58,9 @@ class FlowSmoothLoss(nn.Module):
             damping=self.damping,
             downsample_ratio=1,
         )
-        dyn_prob = torch.sigmoid((ego_residual - self.ego_motion_threshold) / 0.02)
+        dyn_prob = torch.sigmoid(
+            (ego_residual - self.ego_motion_threshold) / max(self.ego_motion_temperature, 1e-6)
+        )
         return self.background_sample_weight + self.foreground_boost * dyn_prob
 
     def _single_sample_loss(
