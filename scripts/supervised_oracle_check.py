@@ -73,37 +73,43 @@ def hungarian_balanced_ce_loss(
                 uniq_ids = uniq_ids[top_order]
 
             g_cnt = int(uniq_ids.numel())
-            gt_masks = (gt_v.unsqueeze(0) == uniq_ids.unsqueeze(1)).float()  # [G, N_v]
-
-            # Soft-Dice Hungarian matching between G GT instances and K predicted slots
+            # Fast O(N) vectorized Soft-Dice Hungarian matching (avoids dense [G, N] float allocation)
+            gt_local = torch.full((n_v,), -1, dtype=torch.long, device=device)
+            for idx_g, uid in enumerate(uniq_ids):
+                gt_local[gt_v == uid] = idx_g
+            in_gt = gt_local >= 0
             with torch.no_grad():
-                inter = gt_masks @ probs_v.t()  # [G, K]
-                denom = gt_masks.sum(dim=1, keepdim=True) + probs_v.sum(dim=1).unsqueeze(0)
+                inter = torch.zeros((g_cnt, k_slots), dtype=torch.float32, device=device)
+                inter.index_add_(0, gt_local[in_gt], probs_v[:, in_gt].transpose(0, 1))
+                gt_counts_f = counts[:g_cnt].float().unsqueeze(1) if uniq_ids.numel() == counts.numel() else torch.bincount(gt_local[in_gt], minlength=g_cnt).float().unsqueeze(1)
+                denom = gt_counts_f + probs_v.sum(dim=1).unsqueeze(0)
                 dice = (2.0 * inter) / denom.clamp_min(1.0)
                 cost = (-dice).cpu().numpy()
                 row_ind, col_ind = linear_sum_assignment(cost)
 
             target = torch.full((n_v,), -100, dtype=torch.long, device=device)
-            inst_masks: list[torch.Tensor] = []
-            dice_terms: list[torch.Tensor] = []
+            col_for_g = torch.full((g_cnt,), -1, dtype=torch.long, device=device)
             for r, c in zip(row_ind, col_ind, strict=True):
-                m_g = gt_v == uniq_ids[int(r)]
-                target[m_g] = int(c)
-                inst_masks.append(m_g)
-                if dice_weight > 0.0:
-                    p_c = probs_grad_v[int(c)]
-                    m_f = m_g.float()
-                    inter_g = (p_c * m_f).sum()
-                    dice_g = (2.0 * inter_g + 1.0) / (p_c.sum() + m_f.sum() + 1.0)
-                    dice_terms.append(1.0 - dice_g)
+                col_for_g[int(r)] = int(c)
+            target[in_gt] = col_for_g[gt_local[in_gt]]
 
             ce_per_pt = F.cross_entropy(
                 logits_v.transpose(0, 1), target, ignore_index=-100, reduction="none"
             )
-            inst_losses = [ce_per_pt[m_g].mean() for m_g in inst_masks]
-            sample_loss = torch.stack(inst_losses).mean()
-            if dice_weight > 0.0 and dice_terms:
-                sample_loss = sample_loss + dice_weight * torch.stack(dice_terms).mean()
+            ce_sum_g = torch.zeros((g_cnt,), dtype=torch.float32, device=device)
+            ce_sum_g.index_add_(0, gt_local[in_gt], ce_per_pt[in_gt])
+            g_cnts = torch.bincount(gt_local[in_gt], minlength=g_cnt).float().clamp_min(1.0)
+            sample_loss = (ce_sum_g / g_cnts).mean()
+
+            if dice_weight > 0.0:
+                # Vectorized per-instance Soft-Dice loss over matched slots (direct FP suppression!)
+                inter_grad = torch.zeros((g_cnt,), dtype=torch.float32, device=device)
+                matched_probs = probs_grad_v[col_for_g[gt_local[in_gt]], torch.nonzero(in_gt, as_tuple=False).squeeze(-1)]
+                inter_grad.index_add_(0, gt_local[in_gt], matched_probs)
+                pred_mass_g = probs_grad_v[col_for_g].sum(dim=1)
+                dice_g = (2.0 * inter_grad + 1.0) / (pred_mass_g + g_cnts + 1.0)
+                sample_loss = sample_loss + dice_weight * (1.0 - dice_g).mean()
+
             losses.append(sample_loss)
             matched_counts.append(g_cnt)
 
@@ -255,8 +261,13 @@ def main() -> None:
                     dice_weight=args.dice_weight,
                 )
                 if args.aux_weight > 0.0 and pred.aux_voxel_logits:
+                    # Supervise the end of cycle 1 (mid-layer) + pre-final layer to keep deep supervision
+                    # without running 5x redundant CPU Hungarian matching loops per batch.
+                    n_aux = len(pred.aux_voxel_logits)
+                    sel_idx = sorted({n_aux // 2, n_aux - 1})
                     aux_losses: list[torch.Tensor] = []
-                    for aux_v_lg in pred.aux_voxel_logits:
+                    for idx_a in sel_idx:
+                        aux_v_lg = pred.aux_voxel_logits[idx_a]
                         aux_full_lg, aux_full_pr = _upsample_aux_voxel_logits(
                             aux_v_lg, pred.valid_point_idxes, pred.point_to_voxel, batch
                         )

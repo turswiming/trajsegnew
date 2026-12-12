@@ -86,9 +86,10 @@ class ModelConfig:
             raise ValueError(
                 f"Unknown model.query_init '{self.query_init}'. Expected 'fps' or 'learned'."
             )
-        if self.mask_head_type not in {"dot", "cosine"}:
+        if self.mask_head_type not in {"cosine_bias", "dot", "cosine"}:
             raise ValueError(
-                f"Unknown model.mask_head_type '{self.mask_head_type}'. Expected 'dot' or 'cosine'."
+                f"Unknown model.mask_head_type '{self.mask_head_type}'. "
+                "Expected 'cosine_bias', 'dot', or 'cosine'."
             )
         if len(self.voxel_size) != 3 or any(v <= 0 for v in self.voxel_size):
             raise ValueError(f"model.voxel_size must be 3 positive floats, got {self.voxel_size}")

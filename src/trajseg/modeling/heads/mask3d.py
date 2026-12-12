@@ -291,6 +291,7 @@ class Mask3DHead(nn.Module):
             self.learned_queries: nn.Embedding | None = None
             self.learned_query_pos: nn.Embedding | None = None
         else:
+            # Mask2Former / MaskPLS outdoor LiDAR default: normal-init diverse queries + learned pos
             self.global_query = None
             self.fg_query_prior = None
             self.learned_queries = nn.Embedding(self.n_slot, self.embed_dim)
@@ -319,7 +320,7 @@ class Mask3DHead(nn.Module):
         coors_bxyz: Tensor,
         stride: int,
         batch_size: int,
-    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, list[int]]:
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, list[int]]:
         """Project sparse scale features + positions and pad into `[B, max_V_s, D]` tensors."""
         device = feats.device
         proj_feats = self.scale_projs[scale_idx](feats)  # [V_total, D]
@@ -327,7 +328,6 @@ class Mask3DHead(nn.Module):
         pos_enc = self.pos_enc(xyz).to(dtype=proj_feats.dtype)
 
         batch_ids = coors_bxyz[:, 0].to(torch.long)
-        # Split per-sample indices cleanly (preserves exact order)
         per_sample_idx = [
             torch.nonzero(batch_ids == b, as_tuple=False).squeeze(-1) for b in range(batch_size)
         ]
@@ -341,8 +341,7 @@ class Mask3DHead(nn.Module):
         padded_xyz = torch.zeros((batch_size, max_n, 3), dtype=torch.float32, device=device)
         valid_tok = torch.zeros((batch_size, max_n), dtype=torch.bool, device=device)
 
-        # Also map global flat coarse voxel idx -> local [0..n_b-1] position inside sample b
-        flat_to_local = torch.full((feats.shape[0],), -1, dtype=torch.long, device=device)
+        flat_to_local = torch.zeros((feats.shape[0],), dtype=torch.long, device=device)
         for b, idx in enumerate(per_sample_idx):
             n_b = counts[b]
             if n_b > 0:
@@ -352,7 +351,7 @@ class Mask3DHead(nn.Module):
                 valid_tok[b, :n_b] = True
                 flat_to_local[idx] = torch.arange(n_b, dtype=torch.long, device=device)
 
-        return padded_feats, padded_pos, padded_xyz, valid_tok, flat_to_local, counts
+        return padded_feats, padded_pos, padded_xyz, valid_tok, batch_ids, flat_to_local, counts
 
     def _init_queries(
         self,
@@ -394,44 +393,46 @@ class Mask3DHead(nn.Module):
     @torch.no_grad()
     def _pool_full_probs_to_scale_keep(
         self,
-        full_v_probs_list: list[Tensor],
-        full_to_local_per_sample: list[Tensor],
+        full_v_probs_cat: Tensor,
+        full_to_flat_safe: Tensor,
+        n_coarse_total: int,
+        coarse_batch_ids: Tensor,
+        coarse_local_pos: Tensor,
+        batch_size: int,
         max_n_scale: int,
     ) -> Tensor:
-        """Max-pool full-res softmax probs `[K, V_b]` onto coarse scale tokens -> `[B, K, max_N_s]` keep mask."""
-        bsz = len(full_v_probs_list)
-        device = full_v_probs_list[0].device
-        keep = torch.zeros((bsz, self.n_slot, max_n_scale), dtype=torch.bool, device=device)
-        threshold = 1.0 / (2.0 * float(self.n_slot))
+        """Fully vectorized zero-sync GPU max-pool of `[K, V_full_total]` probs -> `[B, K, max_N_s]` keep mask."""
+        device = full_v_probs_cat.device
+        keep = torch.zeros((batch_size, self.n_slot, max_n_scale), dtype=torch.bool, device=device)
+        if full_v_probs_cat.shape[1] == 0 or n_coarse_total == 0:
+            return keep
 
-        for b in range(bsz):
-            v_probs = full_v_probs_list[b]  # [K, V_b]
-            local_idx = full_to_local_per_sample[b]  # [V_b]
-            if v_probs.shape[1] == 0:
-                continue
-            valid = local_idx >= 0
-            if not valid.any():
-                continue
-            src = v_probs[:, valid]  # [K, M]
-            idx = local_idx[valid].unsqueeze(0).expand(self.n_slot, -1)  # [K, M]
-            coarse_max = torch.zeros((self.n_slot, max_n_scale), dtype=src.dtype, device=device)
-            coarse_max.scatter_reduce_(1, idx, src, reduce="amax", include_self=False)
-            keep[b] = coarse_max >= threshold
+        threshold = 1.0 / (2.0 * float(self.n_slot))
+        # Extra dummy column `n_coarse_total` absorbs dropped odd-boundary voxels (-1 -> n_coarse_total)
+        coarse_max = torch.zeros(
+            (self.n_slot, n_coarse_total + 1), dtype=full_v_probs_cat.dtype, device=device
+        )
+        idx = full_to_flat_safe.unsqueeze(0).expand(self.n_slot, -1)
+        coarse_max.scatter_reduce_(1, idx, full_v_probs_cat, reduce="amax", include_self=False)
+        coarse_keep = coarse_max[:, :n_coarse_total] >= threshold  # [K, V_s_total]
+        keep[coarse_batch_ids, :, coarse_local_pos] = coarse_keep.transpose(0, 1)
         return keep
 
     def forward(
         self,
         scales: list[tuple[Tensor, Tensor, int]],
         full_coors_bxyz: Tensor,
+        voxel_pos_per_sample: list[Tensor],
         voxel_counts: list[int],
         batch_size: int,
         predict_voxel_logits_fn: Callable[[Tensor], list[Tensor]],
     ) -> tuple[Tensor, list[list[Tensor]], list[Tensor]]:
-        """Run multi-scale Masked Cross-Attention decoding.
+        """Run multi-scale Masked Cross-Attention decoding with dynamic 3D centroid query anchoring.
 
         Args:
             scales: Coarse-to-fine list of `(feats, coors_bxyz, stride)` from backbone.
             full_coors_bxyz: `[V_full_total, 4]` int32 full-res coordinates.
+            voxel_pos_per_sample: Per-sample `[V_b, 3]` metric voxel coordinates for centroid updates.
             voxel_counts: Per-sample full-res voxel counts `len == batch_size`.
             batch_size: Number of scenes in batch.
             predict_voxel_logits_fn: Maps normalized queries `[B, K, D]` -> per-sample FP32 `[K, V_b]` logits.
@@ -441,46 +442,40 @@ class Mask3DHead(nn.Module):
             aux_voxel_logits: `[L-1][B]` intermediate `[K, V_b]` logits (only populated in train mode).
             final_voxel_logits: `[B]` final `[K, V_b]` FP32 voxel logits.
         """
+        del voxel_counts
         prepared_scales = []
-        full_to_scale_local: list[list[Tensor]] = []
-
-        # Compute full-res voxel offsets per sample
-        offsets = [0]
-        for c in voxel_counts:
-            offsets.append(offsets[-1] + c)
+        pool_meta: list[tuple[Tensor, int, Tensor, Tensor]] = []
 
         for s_idx, (s_feats, s_coors, stride) in enumerate(scales):
-            p_feats, p_pos, p_xyz, valid_tok, flat_to_local, counts = self._prepare_scale(
+            p_feats, p_pos, p_xyz, valid_tok, b_ids, local_pos, counts = self._prepare_scale(
                 s_idx, s_feats, s_coors, stride, batch_size
             )
             prepared_scales.append((p_feats, p_pos, p_xyz, valid_tok, counts, stride))
 
             if self.masked_attention:
+                n_coarse = int(s_feats.shape[0])
                 full_to_flat = _build_full_to_coarse_map(
                     full_coors_bxyz, s_coors, stride, self.spatial_shape
                 )
-                per_b_local: list[Tensor] = []
-                for b in range(batch_size):
-                    f_slice = full_to_flat[offsets[b] : offsets[b + 1]]
-                    loc = torch.where(
-                        f_slice >= 0,
-                        flat_to_local[f_slice.clamp_min(0)],
-                        torch.full_like(f_slice, -1),
-                    )
-                    per_b_local.append(loc)
-                full_to_scale_local.append(per_b_local)
+                full_to_flat_safe = torch.where(
+                    full_to_flat >= 0,
+                    full_to_flat,
+                    torch.full_like(full_to_flat, n_coarse),
+                )
+                pool_meta.append((full_to_flat_safe, n_coarse, b_ids, local_pos))
 
-        # Choose FPS anchor scale: finest scale with stride >= 8 (y1 = 1.6m, ~1800 voxels), else coarsest
+        # Choose FPS anchor scale (only used if query_init == "fps"): finest scale with stride >= 8
         anchor_s_idx = 0
         for s_idx, (_, _, _, _, _, stride) in enumerate(prepared_scales):
             if stride >= 8:
                 anchor_s_idx = s_idx
         a_feats, a_pos, a_xyz, _, a_counts, _ = prepared_scales[anchor_s_idx]
 
-        q_content, q_pos = self._init_queries(a_feats, a_pos, a_xyz, a_counts)
+        q_content, base_q_pos = self._init_queries(a_feats, a_pos, a_xyz, a_counts)
+        q_pos = base_q_pos
 
         aux_voxel_logits: list[list[Tensor]] = []
-        prev_v_probs: list[Tensor] | None = None
+        prev_v_probs_cat: Tensor | None = None
         num_layers = self.n_transformer_layer
 
         for l_idx, layer in enumerate(self.layers):
@@ -489,10 +484,15 @@ class Mask3DHead(nn.Module):
             kv_feats, kv_pos, _, valid_tok, _, _ = prepared_scales[s_idx]
 
             region_keep: Tensor | None = None
-            if self.masked_attention and prev_v_probs is not None:
+            if self.masked_attention and prev_v_probs_cat is not None:
+                f2f_safe, n_coarse, b_ids, loc_pos = pool_meta[s_idx]
                 region_keep = self._pool_full_probs_to_scale_keep(
-                    prev_v_probs,
-                    full_to_scale_local[s_idx],
+                    prev_v_probs_cat,
+                    f2f_safe,
+                    n_coarse,
+                    b_ids,
+                    loc_pos,
+                    batch_size,
                     kv_feats.shape[1],
                 )
 
@@ -509,16 +509,32 @@ class Mask3DHead(nn.Module):
             if is_last:
                 final_queries = self.final_norm(q_content)
                 final_voxel_logits = predict_voxel_logits_fn(final_queries)
-            elif self.training or self.masked_attention:
+            else:
                 q_mid = self.final_norm(q_content)
                 if self.training:
                     mid_logits = predict_voxel_logits_fn(q_mid)
                     aux_voxel_logits.append(mid_logits)
+                    mid_probs_list = [F.softmax(lg, dim=0) for lg in mid_logits]
                     if self.masked_attention:
-                        prev_v_probs = [F.softmax(lg.detach(), dim=0) for lg in mid_logits]
+                        prev_v_probs_cat = torch.cat([p.detach() for p in mid_probs_list], dim=1)
                 else:
                     with torch.no_grad():
                         mid_logits = predict_voxel_logits_fn(q_mid)
-                        prev_v_probs = [F.softmax(lg, dim=0) for lg in mid_logits]
+                        mid_probs_list = [F.softmax(lg, dim=0) for lg in mid_logits]
+                        if self.masked_attention:
+                            prev_v_probs_cat = torch.cat(mid_probs_list, dim=1)
+
+                # Dynamic 3D mass-centroid positional update (DAB-DETR / Slot-Attention geometry):
+                # each query dynamically anchors its 3D Fourier PE to the center of its predicted mask.
+                centers = torch.zeros(
+                    (batch_size, self.n_slot, 3), dtype=torch.float32, device=q_content.device
+                )
+                for b in range(batch_size):
+                    vp = mid_probs_list[b]  # [K, V_b]
+                    vxyz = voxel_pos_per_sample[b].float()  # [V_b, 3]
+                    if vp.shape[1] > 0:
+                        mass = vp.sum(dim=1, keepdim=True).clamp_min(1e-4)  # [K, 1]
+                        centers[b] = (vp @ vxyz) / mass
+                q_pos = base_q_pos + self.pos_enc(centers).to(dtype=base_q_pos.dtype)
 
         return final_queries, aux_voxel_logits, final_voxel_logits

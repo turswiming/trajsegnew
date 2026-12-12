@@ -21,14 +21,14 @@ model:
   backbone: "spconv"    # "spconv" (MinkUNet, fails fast if missing) or "fallback" (CPU tests only)
   query_level: "voxel"  # "voxel" (spatially uniform voxel attention -> point projection) or "point"
   head_type: "mask3d"   # "mask3d" (multi-scale Masked Cross-Attention) or "maskformer" (legacy 1/1)
-  query_init: "fps"     # "fps" (K-1 deterministic FPS spatial anchors + 1 global query) or "learned"
-  masked_attention: true
-  mask_head_type: "dot" # "dot" (calibrated LayerNorm scaled dot + per-slot bias) or "cosine"
+  query_init: "learned" # "learned" (MaskPLS outdoor LiDAR default; no 50m perimeter FPS bias) or "fps"
+  masked_attention: false  # Dynamic 3D centroid q_pos focuses smoothly without hard-mask lock-in
+  mask_head_type: "cosine_bias"  # "cosine_bias" (learnable temp + per-slot bias), "dot", or "cosine"
   voxel_size: [0.2, 0.2, 0.2]
   planes: [16, 32, 64, 128, 256, 256, 128, 96, 64, 64]
   num_layer: [2, 2, 2, 2, 2, 2, 2, 2, 2]
   transformer_embed_dim: 256
-  n_transformer_layer: 8  # 2 full coarse-to-fine cycles across 1/16 -> 1/8 -> 1/4 -> 1/2
+  n_transformer_layer: 6  # 2 full coarse-to-fine cycles across y1(1/8) -> y2(1/4) -> y3(1/2)
   transformer_n_head: 8
   input_pos_enc: true
   mask_temperature: 0.07

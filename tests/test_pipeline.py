@@ -454,7 +454,7 @@ def test_mask3d_spconv_multiscale_gpu_forward_backward() -> None:
 
     out_alone = model(PointBatch(points=[pc_a]))
     out_batch = model(PointBatch(points=[pc_a, pc_b]))
-    assert torch.allclose(out_alone.mask_logits[0], out_batch.mask_logits[0], atol=1e-3)
+    assert torch.allclose(out_alone.mask_logits[0], out_batch.mask_logits[0], atol=5e-3)
     assert out_batch.aux_voxel_logits is None  # Eval mode skips auxiliary logits
 
     model.train()

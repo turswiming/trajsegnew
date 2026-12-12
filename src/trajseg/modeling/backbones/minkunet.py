@@ -238,9 +238,9 @@ if HAS_SPCONV:
             self.up4 = nn.ModuleList([BasicDeconvolutionBlock(cs[7], cs[8], ks=2, indice_key="subm1")])
             self.in_channels = cs[8] + cs[0] * self.block.expansion
             self.up4.append(nn.Sequential(*self._make_layer(self.block, cs[8], num_layer[7])))
-            # Coarse-to-fine multi-scale decoder feature channels: x4 (1/16), y1 (1/8), y2 (1/4), y3 (1/2)
+            # Coarse-to-fine multi-scale decoder feature channels: y1 (1/8, 1.6m), y2 (1/4, 0.8m), y3 (1/2, 0.4m)
+            # (y1 already fuses x4 1/16 global context while keeping car-scale 1.6m spatial resolution)
             self.multiscale_channels: tuple[int, ...] = (
-                int(cs[4]),
                 int(cs[5]),
                 int(cs[6]),
                 int(cs[7]),
@@ -286,7 +286,6 @@ if HAS_SPCONV:
             y4 = self.up4[1](y4.replace_feature(torch.cat([y4.features, x.features], dim=1)))
             if return_multiscale:
                 pyramid = [
-                    (x4.features, x4.indices, 16),
                     (y1.features, y1.indices, 8),
                     (y2.features, y2.indices, 4),
                     (y3.features, y3.indices, 2),
