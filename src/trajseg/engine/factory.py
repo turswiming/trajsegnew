@@ -30,6 +30,7 @@ def build_model(config: ExperimentConfig) -> DeltaFlowSeg:
         input_pos_enc=m.input_pos_enc,
         mask_temperature=m.mask_temperature,
         backbone_type=m.backbone,
+        query_level=m.query_level,
     )
 
 

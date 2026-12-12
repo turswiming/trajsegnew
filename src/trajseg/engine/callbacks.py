@@ -139,6 +139,13 @@ class MaskHealthCallback(L.Callback):
                 on_epoch=True,
                 batch_size=1,
             )
+        pl_module.log(
+            "data/voxels_per_batch",
+            float(pred.total_voxels),
+            on_step=True,
+            on_epoch=True,
+            batch_size=1,
+        )
         pl_module.log("data/valid_point_ratio", valid_ratio, on_step=True, on_epoch=True, batch_size=bsz)
         pl_module.log(
             "train/active_slots", active, on_step=True, on_epoch=True, prog_bar=True, batch_size=bsz

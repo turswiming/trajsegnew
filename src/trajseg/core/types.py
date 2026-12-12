@@ -43,15 +43,23 @@ class PointBatch:
 
 @dataclass(frozen=True)
 class SegPrediction:
-    """Per-sample segmentation model output aligned 1-to-1 with input `PointBatch`."""
+    """Per-sample voxel-level & upsampled full-point segmentation outputs."""
 
-    mask_logits: list[Tensor]  # Each [K, N_b]
-    pred_masks: list[Tensor]   # Each [K, N_b] probabilities summing to 1 over K
-    valid_masks: list[Tensor]  # Each [N_b] bool (points inside voxel grid bounds)
+    mask_logits: list[Tensor]        # Full-point logits [K, N_b] (for validation & inference)
+    pred_masks: list[Tensor]         # Full-point probabilities [K, N_b]
+    valid_masks: list[Tensor]        # Full-point bool in-range mask [N_b]
+    voxel_points: list[Tensor]       # Mean 3D coordinates of each occupied voxel [V_b, 3]
+    voxel_pred_masks: list[Tensor]   # Per-voxel slot probabilities [K, V_b]
+    point_to_voxel: list[Tensor]     # Inverse map from valid points -> voxel index [M_b]
+    valid_point_idxes: list[Tensor]  # Indices of valid points inside original cloud [M_b]
 
     @property
     def batch_size(self) -> int:
         return len(self.pred_masks)
+
+    @property
+    def total_voxels(self) -> int:
+        return sum(int(v.shape[0]) for v in self.voxel_points)
 
 
 @dataclass(frozen=True)

@@ -108,7 +108,8 @@ def test_file_grouped_shuffle_sampler_covers_all_indices() -> None:
     assert epoch0 != epoch1
 
 
-def test_deltaflow_seg_padding_mask_isolation_and_grad() -> None:
+@pytest.mark.parametrize("query_level", ["voxel", "point"])
+def test_deltaflow_seg_padding_mask_isolation_and_grad(query_level: str) -> None:
     torch.manual_seed(42)
     model = DeltaFlowSeg(
         n_slot=8,
@@ -119,6 +120,7 @@ def test_deltaflow_seg_padding_mask_isolation_and_grad() -> None:
         transformer_n_head=4,
         backbone_type="fallback",
         input_pos_enc=True,
+        query_level=query_level,
     )
     model.eval()
 

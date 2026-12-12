@@ -24,7 +24,7 @@ class DataConfig:
     point_cloud_range: list[float] = field(
         default_factory=lambda: [-51.2, -51.2, -3.0, 51.2, 51.2, 4.2]
     )
-    train_split_quadrants: bool = True
+    train_split_quadrants: bool = False
     val_split_quadrants: bool = False
     file_grouped_shuffle: bool = True
     file_group_size: int = 4
@@ -47,6 +47,7 @@ class DataConfig:
 class ModelConfig:
     type: str = "deltaflow_seg"
     backbone: str = "spconv"
+    query_level: str = "voxel"
     voxel_size: list[float] = field(default_factory=lambda: [0.2, 0.2, 0.2])
     planes: list[int] = field(default_factory=lambda: [16, 32, 64, 128, 256, 256, 128, 64, 32, 16])
     num_layer: list[int] = field(default_factory=lambda: [2, 2, 2, 2, 2, 2, 2, 2, 2])
@@ -62,6 +63,10 @@ class ModelConfig:
         if self.backbone not in {"spconv", "fallback"}:
             raise ValueError(
                 f"Unknown model.backbone '{self.backbone}'. Expected 'spconv' or 'fallback'."
+            )
+        if self.query_level not in {"voxel", "point"}:
+            raise ValueError(
+                f"Unknown model.query_level '{self.query_level}'. Expected 'voxel' or 'point'."
             )
         if len(self.voxel_size) != 3 or any(v <= 0 for v in self.voxel_size):
             raise ValueError(f"model.voxel_size must be 3 positive floats, got {self.voxel_size}")
@@ -139,12 +144,20 @@ class TrajectoryConfig:
 
 @dataclass
 class LossConfig:
+    loss_level: str = "voxel"
     flow_smooth_weight: float = 1.0
     point_smooth_weight: float = 0.2
     trajectory_weight: float = 0.0
     flow_smooth: FlowSmoothConfig = field(default_factory=FlowSmoothConfig)
     point_smooth: PointSmoothConfig = field(default_factory=PointSmoothConfig)
     trajectory: TrajectoryConfig = field(default_factory=TrajectoryConfig)
+
+    def validate(self) -> None:
+        if self.loss_level not in {"voxel", "point"}:
+            raise ValueError(
+                f"Unknown loss.loss_level '{self.loss_level}'. Expected 'voxel' or 'point'."
+            )
+        self.point_smooth.validate()
 
 
 @dataclass
@@ -209,7 +222,7 @@ class ExperimentConfig:
         self.data.validate()
         self.model.validate()
         self.training.validate()
-        self.loss.point_smooth.validate()
+        self.loss.validate()
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

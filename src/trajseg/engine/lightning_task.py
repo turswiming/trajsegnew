@@ -50,6 +50,7 @@ class SegmentationTask(L.LightningModule):
             input_pos_enc=m.input_pos_enc,
             mask_temperature=m.mask_temperature,
             backbone_type=m.backbone,
+            query_level=m.query_level,
         )
 
     def on_fit_start(self) -> None:

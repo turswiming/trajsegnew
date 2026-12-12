@@ -1,4 +1,4 @@
-"""Loss composition and scheduling decoupled from PyTorch Lightning."""
+"""Loss composition and scheduling decoupled from PyTorch Lightning (supports voxel & point levels)."""
 
 from __future__ import annotations
 
@@ -12,6 +12,18 @@ from trajseg.core import LossConfig, LossOutput, PointBatch, SegPrediction
 from trajseg.modeling.losses.flow_smooth import FlowSmoothLoss
 from trajseg.modeling.losses.point_smooth import PointSmoothLoss
 from trajseg.modeling.losses.trajectory import TrajectoryLoss3D
+
+
+def _scatter_mean_per_voxel(values: Tensor, index: Tensor, num_voxels: int) -> Tensor:
+    """Aggregate `[M, ...]` per-point tensor into `[V, ...]` voxel means."""
+    if num_voxels == 0:
+        return values.new_empty((0, *values.shape[1:]))
+    flat = values.reshape(values.shape[0], -1)
+    out = flat.new_zeros((num_voxels, flat.shape[1]))
+    out.index_add_(0, index, flat)
+    counts = torch.zeros((num_voxels,), dtype=flat.dtype, device=flat.device)
+    counts.index_add_(0, index, torch.ones((index.shape[0],), dtype=flat.dtype, device=flat.device))
+    return (out / counts.clamp_min(1.0).unsqueeze(1)).reshape((num_voxels, *values.shape[1:]))
 
 
 class LossComposer(nn.Module):
@@ -45,6 +57,52 @@ class LossComposer(nn.Module):
             return base_weight
         return base_weight * ((step - start) / float(end - start))
 
+    def _prepare_loss_targets(
+        self,
+        pred: SegPrediction,
+        batch: PointBatch,
+    ) -> tuple[list[Tensor], list[Tensor], list[Tensor] | None, list[Tensor] | None, list[Tensor] | None]:
+        """Select either spatially uniform voxel-level or full point-level tensors for losses."""
+        if self.cfg.loss_level == "point":
+            return (
+                batch.points,
+                pred.pred_masks,
+                batch.flows,
+                batch.multi_flows,
+                pred.valid_masks,
+            )
+
+        # Voxel-level mode: aggregate flows onto occupied 0.2m voxels (all voxels are valid!)
+        voxel_flows: list[Tensor] | None = None
+        if batch.flows is not None:
+            voxel_flows = []
+            for b, fl in enumerate(batch.flows):
+                valid_idx = pred.valid_point_idxes[b]
+                p2v = pred.point_to_voxel[b]
+                num_v = pred.voxel_points[b].shape[0]
+                voxel_flows.append(_scatter_mean_per_voxel(fl[valid_idx], p2v, num_v))
+
+        voxel_multi_flows: list[Tensor] | None = None
+        if batch.multi_flows is not None:
+            voxel_multi_flows = []
+            for b, mf in enumerate(batch.multi_flows):
+                valid_idx = pred.valid_point_idxes[b]
+                p2v = pred.point_to_voxel[b]
+                num_v = pred.voxel_points[b].shape[0]
+                # mf is [S, N, 3] -> transpose to [N, S, 3], scatter-mean -> [V, S, 3] -> [S, V, 3]
+                mf_v = _scatter_mean_per_voxel(
+                    mf[:, valid_idx].transpose(0, 1), p2v, num_v
+                ).transpose(0, 1)
+                voxel_multi_flows.append(mf_v)
+
+        return (
+            pred.voxel_points,
+            pred.voxel_pred_masks,
+            voxel_flows,
+            voxel_multi_flows,
+            None,
+        )
+
     def forward(
         self,
         pred: SegPrediction,
@@ -58,10 +116,12 @@ class LossComposer(nn.Module):
         components: dict[str, Tensor] = {}
         scalars: dict[str, float] = {}
 
-        if self.cfg.flow_smooth_weight > 0.0 and batch.flows is not None:
-            raw_flow = self.flow_smooth(
-                batch.points, pred.pred_masks, batch.flows, valid_masks=pred.valid_masks
-            )
+        pts_in, masks_in, flows_in, multi_flows_in, valid_in = self._prepare_loss_targets(
+            pred, batch
+        )
+
+        if self.cfg.flow_smooth_weight > 0.0 and flows_in is not None:
+            raw_flow = self.flow_smooth(pts_in, masks_in, flows_in, valid_masks=valid_in)
             weighted_flow = self.cfg.flow_smooth_weight * raw_flow
             total = total + weighted_flow
             components["flow_smooth"] = weighted_flow.detach()
@@ -70,7 +130,7 @@ class LossComposer(nn.Module):
         ps_w = self.point_smooth_weight(step)
         scalars["point_smooth_weight"] = ps_w
         if ps_w > 0.0:
-            raw_ps = self.point_smooth(batch.points, pred.pred_masks)
+            raw_ps = self.point_smooth(pts_in, masks_in)
             weighted_ps = ps_w * raw_ps
             total = total + weighted_ps
             components["point_smooth"] = weighted_ps.detach()
@@ -82,11 +142,9 @@ class LossComposer(nn.Module):
             include_trajectory
             and self.trajectory is not None
             and self.cfg.trajectory_weight > 0.0
-            and batch.multi_flows is not None
+            and multi_flows_in is not None
         ):
-            raw_traj = self.trajectory(
-                batch.points, pred.pred_masks, batch.multi_flows, valid_masks=pred.valid_masks
-            )
+            raw_traj = self.trajectory(pts_in, masks_in, multi_flows_in, valid_masks=valid_in)
             weighted_traj = self.cfg.trajectory_weight * raw_traj
             total = total + weighted_traj
             components["trajectory"] = weighted_traj.detach()
