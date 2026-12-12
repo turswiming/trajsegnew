@@ -12,7 +12,7 @@ from trajseg.datasets import FileGroupedShuffleSampler
 from trajseg.losses import PointSmoothLoss, TrajectoryLoss3D
 from trajseg.models import DeltaFlowSeg, build_voxel_backbone
 from trajseg.training import SegmentationDataModule, SegmentationLightningModule
-from trajseg.utils import calculate_miou, prepare_point_dict
+from trajseg.utils import calculate_miou, calculate_miou_breakdown, prepare_point_dict
 
 
 def test_config_strict_ssot_and_no_auto_backbone() -> None:
@@ -88,6 +88,12 @@ def test_auxiliary_losses_and_miou() -> None:
     pred[3, 60:] = 10.0
     miou = calculate_miou(pred, gt, min_points=50)
     assert miou is not None and torch.isclose(miou, torch.tensor(1.0))
+
+    motion = torch.cat([torch.full((60,), 0.4), torch.full((60,), 0.01)])
+    breakdown = calculate_miou_breakdown(pred, gt, motion, motion_threshold=0.05, min_points=50)
+    assert breakdown["all"] == 1.0
+    assert breakdown["moving"] == 1.0
+    assert breakdown["static"] == 1.0
 
 
 def test_lightning_synthetic_fit_and_validate() -> None:

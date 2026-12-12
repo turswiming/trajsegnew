@@ -38,21 +38,12 @@ def compute_acc_relax(
     return compute_acc_strict(pred_flow, gt_flow, mask=mask, threshold=threshold)
 
 
-def calculate_miou(
+def _compute_best_instance_ious(
     pred_mask: Tensor,
     gt_mask: Tensor,
     min_points: int = 100,
-) -> Tensor | None:
-    """Compute instance-level mean best-matching IoU (OGC protocol).
-
-    Args:
-        pred_mask: `[K_pred, N]` predicted probabilities or logits (only argmax along dim=0 is used).
-        gt_mask: `[K_gt, N]` binary/one-hot ground-truth instance masks.
-        min_points: Minimum ground-truth instance size to include in evaluation.
-
-    Returns:
-        Scalar mean IoU tensor, or `None` if no GT instance has at least `min_points` points.
-    """
+) -> tuple[Tensor, Tensor] | None:
+    """Return `(best_ious [K_valid], gt_binary_valid [K_valid, N])` under the OGC protocol."""
     if pred_mask.ndim != 2 or gt_mask.ndim != 2:
         raise ValueError(f"Expected 2D masks [K, N], got {pred_mask.shape} and {gt_mask.shape}")
 
@@ -80,7 +71,56 @@ def calculate_miou(
     intersections = gt_binary @ pred_onehot.t()
     unions = gt_sizes.unsqueeze(1) + pred_sizes.unsqueeze(0) - intersections
     ious = torch.where(unions > 0, intersections / unions.clamp_min(1e-8), torch.zeros_like(unions))
+    return ious.max(dim=1).values, gt_binary
 
-    best_ious = ious.max(dim=1).values
-    mean_iou = best_ious.mean()
+
+def calculate_miou(
+    pred_mask: Tensor,
+    gt_mask: Tensor,
+    min_points: int = 100,
+) -> Tensor | None:
+    """Compute instance-level mean best-matching IoU (OGC protocol)."""
+    res = _compute_best_instance_ious(pred_mask, gt_mask, min_points=min_points)
+    if res is None:
+        return None
+    mean_iou = res[0].mean()
     return None if torch.isnan(mean_iou) else mean_iou
+
+
+def calculate_miou_breakdown(
+    pred_mask: Tensor,
+    gt_mask: Tensor,
+    point_motion_mag: Tensor,
+    motion_threshold: float = 0.05,
+    min_points: int = 100,
+) -> dict[str, float | None]:
+    """Compute overall, moving-instance, and static-instance mIoU under the OGC protocol.
+
+    Each valid GT instance is classified as moving if the median ego-compensated motion
+    magnitude of its points is at least `motion_threshold` (meters/frame).
+    """
+    res = _compute_best_instance_ious(pred_mask, gt_mask, min_points=min_points)
+    if res is None:
+        return {"all": None, "moving": None, "static": None}
+
+    best_ious, gt_binary = res
+    n_common = gt_binary.shape[1]
+    motion = point_motion_mag[:n_common].float()
+
+    is_moving = torch.zeros(gt_binary.shape[0], dtype=torch.bool, device=gt_binary.device)
+    for g in range(gt_binary.shape[0]):
+        pts_motion = motion[gt_binary[g] > 0.5]
+        if pts_motion.numel() > 0:
+            is_moving[g] = torch.median(pts_motion) >= motion_threshold
+
+    def _safe_mean(vals: Tensor) -> float | None:
+        if vals.numel() == 0:
+            return None
+        m = vals.mean()
+        return None if torch.isnan(m) else float(m.item())
+
+    return {
+        "all": _safe_mean(best_ious),
+        "moving": _safe_mean(best_ious[is_moving]),
+        "static": _safe_mean(best_ious[~is_moving]),
+    }

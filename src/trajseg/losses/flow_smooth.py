@@ -57,6 +57,31 @@ class FlowSmoothLoss(nn.Module):
         self.min_effective_slots = float(min_effective_slots)
         self.differentiable_gn_step = bool(differentiable_gn_step)
 
+    @torch.no_grad()
+    def estimate_ego_residual(self, pts: Tensor, flow: Tensor) -> Tensor:
+        """Estimate per-point ego-compensated motion magnitude (meters) via SE(3) Huber IRLS."""
+        device = pts.device
+        with torch.amp.autocast(device_type=device.type, enabled=False):
+            pts32 = pts.float()
+            target32 = pts32 + flow.float()
+            n_pts = pts32.shape[0]
+            if n_pts < 4:
+                return torch.linalg.norm(flow.float(), dim=-1)
+            fit_pts = pts32[:: self.downsample_ratio] if n_pts > self.downsample_ratio * 4 else pts32
+            fit_tgt = target32[:: self.downsample_ratio] if n_pts > self.downsample_ratio * 4 else target32
+            uniform_w = torch.ones((1, fit_pts.shape[0]), dtype=torch.float32, device=device)
+            r_ego, t_ego = optimize_se3_irls(
+                p=fit_pts,
+                q=fit_tgt,
+                weights=uniform_w,
+                num_iters=self.ego_irls_iters,
+                huber_delta=self.ego_motion_threshold,
+                damping=self.damping,
+                differentiable_last_step=False,
+            )
+            ego_pred = apply_se3(r_ego, t_ego, pts32)[0]
+            return torch.linalg.norm(ego_pred - target32, dim=-1)
+
     def _compute_point_importance(self, pts: Tensor, target_pts: Tensor) -> Tensor:
         """Estimate ego-motion on SE(3) and assign smooth metric foreground/background weights."""
         n_pts = pts.shape[0]

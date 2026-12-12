@@ -21,7 +21,7 @@ from trajseg.datasets import (
 from trajseg.losses import FlowSmoothLoss, PointSmoothLoss, TrajectoryLoss3D
 from trajseg.models import DeltaFlowSeg
 from trajseg.utils import (
-    calculate_miou,
+    calculate_miou_breakdown,
     collate_point_batch,
     prepare_point_dict,
 )
@@ -191,25 +191,41 @@ class SegmentationLightningModule(L.LightningModule):
             ps_loss = torch.tensor(0.0, device=self.device)
 
         miou_values: list[float] = []
+        miou_moving_values: list[float] = []
+        miou_static_values: list[float] = []
         if "instance_label" in batch:
             inst_labels_list = batch["instance_label"]
             eval_masks_list = batch.get("eval_mask", [None] * batch_size)
+            motion_thresh = float(self.config.loss.flow_smooth.ego_motion_threshold)
             for i in range(batch_size):
                 inst_label = inst_labels_list[i].to(self.device)
                 eval_mask = eval_masks_list[i]
                 pred_mask_i = masks_list[i]
+                ego_residual_i = self.flow_smooth_loss_fn.estimate_ego_residual(
+                    pcs_list[i], flows_list[i]
+                )
                 if eval_mask is not None:
                     ev = eval_mask.to(self.device).bool().view(-1)
                     if ev.shape[0] == pred_mask_i.shape[1] and ev.any():
                         pred_mask_i = pred_mask_i[:, ev]
                         inst_label = inst_label[ev] if inst_label.ndim == 1 else inst_label[:, ev]
+                        ego_residual_i = ego_residual_i[ev]
 
                 gt_onehot = self._to_gt_onehot(inst_label)
                 if gt_onehot is None:
                     continue
-                miou = calculate_miou(pred_mask_i, gt_onehot)
-                if miou is not None:
-                    miou_values.append(float(miou.item()))
+                breakdown = calculate_miou_breakdown(
+                    pred_mask_i,
+                    gt_onehot,
+                    point_motion_mag=ego_residual_i,
+                    motion_threshold=motion_thresh,
+                )
+                if breakdown["all"] is not None:
+                    miou_values.append(breakdown["all"])
+                if breakdown["moving"] is not None:
+                    miou_moving_values.append(breakdown["moving"])
+                if breakdown["static"] is not None:
+                    miou_static_values.append(breakdown["static"])
 
         self.log(
             "val/flow_smooth_loss",
@@ -242,6 +258,24 @@ class SegmentationLightningModule(L.LightningModule):
                 on_epoch=True,
                 prog_bar=True,
                 batch_size=batch_size,
+            )
+        if miou_moving_values:
+            self.log(
+                "val/miou_moving",
+                sum(miou_moving_values) / len(miou_moving_values),
+                on_step=False,
+                on_epoch=True,
+                prog_bar=True,
+                batch_size=len(miou_moving_values),
+            )
+        if miou_static_values:
+            self.log(
+                "val/miou_static",
+                sum(miou_static_values) / len(miou_static_values),
+                on_step=False,
+                on_epoch=True,
+                prog_bar=True,
+                batch_size=len(miou_static_values),
             )
 
         return {"val_loss": float(flow_loss.detach().item()), "miou": avg_miou}
