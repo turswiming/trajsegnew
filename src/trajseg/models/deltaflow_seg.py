@@ -28,10 +28,10 @@ class DeltaFlowSeg(nn.Module):
         transformer_embed_dim: int = 256,
         n_transformer_layer: int = 2,
         transformer_n_head: int = 8,
-        input_pos_enc: bool = False,
-        mask_temperature: float = 0.05,
+        input_pos_enc: bool = True,
+        mask_temperature: float = 0.07,
         backbone_type: str = "auto",
-        use_padding_mask: bool = False,
+        use_padding_mask: bool = True,
     ) -> None:
         super().__init__()
         self.voxel_size = tuple(float(v) for v in voxel_size)

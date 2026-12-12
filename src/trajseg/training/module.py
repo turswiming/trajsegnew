@@ -104,8 +104,10 @@ class SegmentationLightningModule(L.LightningModule):
         return pcs, flows
 
     @staticmethod
-    def _split_masks(pred_masks: Tensor, batch_idxs: Tensor, batch_size: int) -> list[Tensor]:
-        return [pred_masks[:, batch_idxs == i] for i in range(batch_size)]
+    def _split_by_batch(tensor: Tensor, batch_idxs: Tensor, batch_size: int) -> list[Tensor]:
+        if tensor.ndim == 2:
+            return [tensor[:, batch_idxs == i] for i in range(batch_size)]
+        return [tensor[batch_idxs == i] for i in range(batch_size)]
 
     def _point_smooth_weight(self) -> float:
         base_weight = float(self.config.loss.point_smooth_weight)
@@ -129,14 +131,21 @@ class SegmentationLightningModule(L.LightningModule):
 
         point_dict = prepare_point_dict(pcs_list, self.device)
         outputs = self.model(point_dict)
-        masks_list = self._split_masks(outputs["pred_masks"], outputs["upsampled_batch"], batch_size)
+        masks_list = self._split_by_batch(
+            outputs["pred_masks"], outputs["upsampled_batch"], batch_size
+        )
+        valid_masks_list = self._split_by_batch(
+            outputs["valid_point_mask"], outputs["upsampled_batch"], batch_size
+        )
 
         total_loss = torch.tensor(0.0, device=self.device)
         metrics: dict[str, float] = {}
 
         flow_w = float(self.config.loss.flow_smooth_weight)
         if flow_w > 0.0:
-            flow_loss = self.flow_smooth_loss_fn(pcs_list, masks_list, flows_list)
+            flow_loss = self.flow_smooth_loss_fn(
+                pcs_list, masks_list, flows_list, valid_masks=valid_masks_list
+            )
             total_loss = total_loss + flow_w * flow_loss
             metrics["flow_smooth"] = float((flow_w * flow_loss).detach().item())
 
@@ -174,11 +183,18 @@ class SegmentationLightningModule(L.LightningModule):
 
         point_dict = prepare_point_dict(pcs_list, self.device)
         outputs = self.model(point_dict)
-        masks_list = self._split_masks(outputs["pred_masks"], outputs["upsampled_batch"], batch_size)
+        masks_list = self._split_by_batch(
+            outputs["pred_masks"], outputs["upsampled_batch"], batch_size
+        )
+        valid_masks_list = self._split_by_batch(
+            outputs["valid_point_mask"], outputs["upsampled_batch"], batch_size
+        )
 
         flow_w = float(self.config.loss.flow_smooth_weight)
         if flow_w > 0.0:
-            flow_loss = self.flow_smooth_loss_fn(pcs_list, masks_list, flows_list)
+            flow_loss = self.flow_smooth_loss_fn(
+                pcs_list, masks_list, flows_list, valid_masks=valid_masks_list
+            )
         else:
             flow_loss = torch.tensor(0.0, device=self.device)
 
@@ -300,7 +316,7 @@ class SegmentationLightningModule(L.LightningModule):
                 pcs_list, flows_list = self._unpack_batch(batch)
                 point_dict = prepare_point_dict(pcs_list, self.device)
                 pred = self.model(point_dict)
-                masks_list = self._split_masks(
+                masks_list = self._split_by_batch(
                     pred["pred_masks"], pred["upsampled_batch"], len(pcs_list)
                 )
                 save_segmentation_results(

@@ -1,0 +1,108 @@
+"""End-to-end model, loss, and Lightning pipeline verification tests."""
+
+from __future__ import annotations
+
+import lightning as L
+import torch
+
+from trajseg.config import load_config
+from trajseg.losses import InvarianceLoss, PointSmoothLoss, TrajectoryLoss3D
+from trajseg.models import DeltaFlowSeg
+from trajseg.training import SegmentationDataModule, SegmentationLightningModule
+from trajseg.utils import calculate_miou, prepare_point_dict
+
+
+def test_deltaflow_seg_padding_mask_isolation_and_grad() -> None:
+    torch.manual_seed(42)
+    model = DeltaFlowSeg(
+        n_slot=8,
+        planes=(16, 16),
+        num_layer=(1,),
+        transformer_embed_dim=32,
+        n_transformer_layer=1,
+        transformer_n_head=4,
+        backbone_type="fallback",
+        input_pos_enc=True,
+        use_padding_mask=True,
+    )
+    model.eval()
+
+    pc_small = torch.randn(40, 3) * 3.0
+    pc_large = torch.randn(200, 3) * 5.0
+
+    # Run pc_small alone vs batched alongside pc_large (160 zero-padded tokens)
+    out_alone = model(prepare_point_dict([pc_small], device="cpu"))
+    out_batched = model(prepare_point_dict([pc_small, pc_large], device="cpu"))
+
+    logits_alone = out_alone["mask_logits"]
+    logits_batched_small = out_batched["mask_logits"][:, out_batched["upsampled_batch"] == 0]
+    assert torch.allclose(logits_alone, logits_batched_small, atol=1e-4)
+
+    # Verify clean gradients on training mode
+    model.train()
+    out = model(prepare_point_dict([pc_small, pc_large], device="cpu"))
+    loss = out["pred_masks"].pow(2).mean()
+    loss.backward()
+    for name, param in model.named_parameters():
+        if param.requires_grad and param.grad is not None:
+            assert torch.isfinite(param.grad).all(), f"Non-finite grad in {name}"
+
+
+def test_auxiliary_losses_and_miou() -> None:
+    torch.manual_seed(0)
+    pc = torch.randn(64, 3) * 2.0
+    masks = torch.softmax(torch.randn(4, 64), dim=0).requires_grad_(True)
+
+    ps_loss = PointSmoothLoss()(pcs=[pc], masks=[masks])
+    assert torch.isfinite(ps_loss)
+
+    inv_loss = InvarianceLoss()(masks.T.unsqueeze(0), masks.T.unsqueeze(0).detach())
+    assert torch.isfinite(inv_loss)
+
+    traj = torch.randn(5, 64, 3)
+    traj_loss = TrajectoryLoss3D(r=3, downsample_ratio=2)([traj], [masks], train=True)
+    assert torch.isfinite(traj_loss)
+
+    gt = torch.zeros(2, 120)
+    gt[0, :60] = 1.0
+    gt[1, 60:] = 1.0
+    pred = torch.zeros(4, 120)
+    pred[2, :60] = 10.0
+    pred[3, 60:] = 10.0
+    miou = calculate_miou(pred, gt, min_points=50)
+    assert miou is not None and torch.isclose(miou, torch.tensor(1.0))
+
+
+def test_lightning_synthetic_fit_and_validate() -> None:
+    cfg = load_config(
+        overrides=[
+            "device=cpu",
+            "model.backbone=fallback",
+            "model.transformer_embed_dim=32",
+            "model.n_transformer_layer=1",
+            "model.transformer_n_head=4",
+            "data.num_segments=6",
+            "training.batch_size=2",
+            "training.num_epochs=1",
+            "training.num_workers=0",
+            "training.save_vis_every_n_steps=0",
+            "loss.flow_smooth.downsample_ratio=2",
+        ]
+    )
+    module = SegmentationLightningModule(cfg)
+    datamodule = SegmentationDataModule(cfg, use_synthetic=True)
+
+    trainer = L.Trainer(
+        max_epochs=1,
+        limit_train_batches=2,
+        limit_val_batches=1,
+        accelerator="cpu",
+        devices=1,
+        logger=False,
+        enable_checkpointing=False,
+        enable_progress_bar=False,
+    )
+    trainer.fit(module, datamodule=datamodule)
+    val_metrics = trainer.validate(module, datamodule=datamodule, verbose=False)
+    assert len(val_metrics) == 1
+    assert torch.isfinite(torch.tensor(val_metrics[0]["val/flow_smooth_loss"]))
