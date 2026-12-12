@@ -134,7 +134,7 @@ class DeltaFlowSeg(nn.Module):
             FourierPositionalEncoding3D(
                 embed_dim=self.mask_embed_dim,
                 point_cloud_range=self.point_cloud_range,
-                num_bands=10,
+                num_bands=6,
             )
             if head_type == "mask3d"
             else None
@@ -198,7 +198,7 @@ class DeltaFlowSeg(nn.Module):
             assert self.logit_scale is not None
             q_vec = F.normalize(slot_proj_b[: self.mask_embed_dim, :], dim=0, eps=1e-6)  # [D, K]
             q_bias = slot_proj_b[self.mask_embed_dim :, :].transpose(0, 1)  # [K, 1]
-            scale = self.logit_scale.float().exp().clamp(min=1.0, max=50.0)
+            scale = self.logit_scale.float().exp().clamp(min=1.0, max=25.0)
             return scale * torch.einsum("ck,nc->kn", q_vec, feat_emb_b) + q_bias
         slot_norm = F.normalize(slot_proj_b, dim=0, eps=1e-6)  # [D, K]
         return torch.einsum("ck,nc->kn", slot_norm, feat_emb_b) / self.mask_temperature

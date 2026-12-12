@@ -29,7 +29,7 @@ class FourierPositionalEncoding3D(nn.Module):
         self,
         embed_dim: int,
         point_cloud_range: Sequence[float],
-        num_bands: int = 10,
+        num_bands: int = 6,
     ) -> None:
         super().__init__()
         self.num_bands = int(num_bands)
@@ -270,7 +270,7 @@ class Mask3DHead(nn.Module):
         self.pos_enc = FourierPositionalEncoding3D(
             embed_dim=self.embed_dim,
             point_cloud_range=point_cloud_range,
-            num_bands=10,
+            num_bands=6,
         )
 
         self.scale_projs = nn.ModuleList(
@@ -524,17 +524,18 @@ class Mask3DHead(nn.Module):
                         if self.masked_attention:
                             prev_v_probs_cat = torch.cat(mid_probs_list, dim=1)
 
-                # Dynamic 3D mass-centroid positional update (DAB-DETR / Slot-Attention geometry):
-                # each query dynamically anchors its 3D Fourier PE to the center of its predicted mask.
-                centers = torch.zeros(
-                    (batch_size, self.n_slot, 3), dtype=torch.float32, device=q_content.device
-                )
-                for b in range(batch_size):
-                    vp = mid_probs_list[b]  # [K, V_b]
-                    vxyz = voxel_pos_per_sample[b].float()  # [V_b, 3]
-                    if vp.shape[1] > 0:
-                        mass = vp.sum(dim=1, keepdim=True).clamp_min(1e-4)  # [K, 1]
-                        centers[b] = (vp @ vxyz) / mass
+                # Dynamic 3D mass-centroid positional update (DAB-DETR / Mask-DINO geometry):
+                # detach centers to prevent exploding Jacobians through stacked softmax->Fourier loops.
+                with torch.no_grad():
+                    centers = torch.zeros(
+                        (batch_size, self.n_slot, 3), dtype=torch.float32, device=q_content.device
+                    )
+                    for b in range(batch_size):
+                        vp = mid_probs_list[b].detach()  # [K, V_b]
+                        vxyz = voxel_pos_per_sample[b].float()  # [V_b, 3]
+                        if vp.shape[1] > 0:
+                            mass = vp.sum(dim=1, keepdim=True).clamp_min(1e-4)  # [K, 1]
+                            centers[b] = (vp @ vxyz) / mass
                 q_pos = base_q_pos + self.pos_enc(centers).to(dtype=base_q_pos.dtype)
 
         return final_queries, aux_voxel_logits, final_voxel_logits
