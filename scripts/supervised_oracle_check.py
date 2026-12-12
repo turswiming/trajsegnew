@@ -31,8 +31,9 @@ def hungarian_balanced_ce_loss(
     valid_masks_list: list[torch.Tensor],
     batch: PointBatch,
     min_points: int = 100,
+    dice_weight: float = 0.0,
 ) -> tuple[torch.Tensor, float]:
-    """Compute per-instance balanced Hungarian-matched Cross-Entropy over valid eval points."""
+    """Compute per-instance balanced Hungarian-matched Cross-Entropy (+ optional Soft-Dice) over valid eval points."""
     assert batch.instance_labels is not None
     device = pred_logits_list[0].device
     losses: list[torch.Tensor] = []
@@ -41,6 +42,7 @@ def hungarian_balanced_ce_loss(
     with torch.amp.autocast(device_type=device.type, enabled=False):
         for b in range(len(pred_logits_list)):
             logits = pred_logits_list[b].float()  # [K, N]
+            probs_grad = F.softmax(logits, dim=0)  # [K, N]
             probs = pred_probs_list[b].detach().float()  # [K, N]
             valid = valid_masks_list[b].bool()
             if batch.eval_masks is not None:
@@ -49,6 +51,7 @@ def hungarian_balanced_ce_loss(
 
             logits_v = logits[:, valid]  # [K, N_v]
             probs_v = probs[:, valid]  # [K, N_v]
+            probs_grad_v = probs_grad[:, valid]  # [K, N_v]
             gt_v = gt[valid]  # [N_v]
             n_v = int(gt_v.shape[0])
             k_slots = int(logits_v.shape[0])
@@ -82,21 +85,51 @@ def hungarian_balanced_ce_loss(
 
             target = torch.full((n_v,), -100, dtype=torch.long, device=device)
             inst_masks: list[torch.Tensor] = []
+            dice_terms: list[torch.Tensor] = []
             for r, c in zip(row_ind, col_ind, strict=True):
                 m_g = gt_v == uniq_ids[int(r)]
                 target[m_g] = int(c)
                 inst_masks.append(m_g)
+                if dice_weight > 0.0:
+                    p_c = probs_grad_v[int(c)]
+                    m_f = m_g.float()
+                    inter_g = (p_c * m_f).sum()
+                    dice_g = (2.0 * inter_g + 1.0) / (p_c.sum() + m_f.sum() + 1.0)
+                    dice_terms.append(1.0 - dice_g)
 
             ce_per_pt = F.cross_entropy(
                 logits_v.transpose(0, 1), target, ignore_index=-100, reduction="none"
             )
             inst_losses = [ce_per_pt[m_g].mean() for m_g in inst_masks]
-            losses.append(torch.stack(inst_losses).mean())
+            sample_loss = torch.stack(inst_losses).mean()
+            if dice_weight > 0.0 and dice_terms:
+                sample_loss = sample_loss + dice_weight * torch.stack(dice_terms).mean()
+            losses.append(sample_loss)
             matched_counts.append(g_cnt)
 
     mean_loss = torch.stack(losses).mean()
     mean_g = float(np.mean(matched_counts)) if matched_counts else 0.0
     return mean_loss, mean_g
+
+
+def _upsample_aux_voxel_logits(
+    aux_v_logits: list[torch.Tensor],
+    pred_valid_point_idxes: list[torch.Tensor],
+    pred_point_to_voxel: list[torch.Tensor],
+    batch: PointBatch,
+) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+    """Upsample per-voxel auxiliary logits `[K, V_b]` to full-point tensors `[K, N_b]`."""
+    out_logits: list[torch.Tensor] = []
+    out_probs: list[torch.Tensor] = []
+    for b, v_lg in enumerate(aux_v_logits):
+        n_orig = batch.points[b].shape[0]
+        k_slots = v_lg.shape[0]
+        full_lg = torch.zeros((k_slots, n_orig), dtype=torch.float32, device=v_lg.device)
+        if v_lg.shape[1] > 0:
+            full_lg[:, pred_valid_point_idxes[b]] = v_lg[:, pred_point_to_voxel[b]]
+        out_logits.append(full_lg)
+        out_probs.append(F.softmax(full_lg.detach(), dim=0))
+    return out_logits, out_probs
 
 
 def split_dataset_by_scene(
@@ -120,6 +153,9 @@ def main() -> None:
     parser.add_argument("--batch_size", type=int, default=12)
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--num_workers", type=int, default=6)
+    parser.add_argument("--aux_weight", type=float, default=0.5, help="Mean weight for Mask3D intermediate aux layers")
+    parser.add_argument("--dice_weight", type=float, default=0.0, help="Optional Soft-Dice weight added to CE")
+    parser.add_argument("--override", action="append", default=[], help="OmegaConf dotlist override(s)")
     args = parser.parse_args()
 
     cfg = load_config(
@@ -129,6 +165,7 @@ def main() -> None:
             f"training.batch_size={args.batch_size}",
             f"training.val_batch_size={args.batch_size}",
             f"training.num_workers={args.num_workers}",
+            *args.override,
         ],
     )
     torch.manual_seed(cfg.seed)
@@ -169,6 +206,15 @@ def main() -> None:
     )
 
     model = build_model(cfg).to(device)
+    n_params = sum(p.numel() for p in model.parameters()) / 1e6
+    print(
+        f"[Oracle CE] Model: head={cfg.model.head_type} query_init={cfg.model.query_init} "
+        f"masked_attn={cfg.model.masked_attention} mask_head={cfg.model.mask_head_type} "
+        f"layers={cfg.model.n_transformer_layer} planes={cfg.model.planes} "
+        f"mask_dim={cfg.model.mask_embed_dim} params={n_params:.2f}M "
+        f"aux_w={args.aux_weight} dice_w={args.dice_weight}",
+        flush=True,
+    )
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=cfg.training.weight_decay)
     total_steps = args.epochs * len(train_loader)
     warmup_steps = max(1, int(0.05 * total_steps))
@@ -206,7 +252,24 @@ def main() -> None:
                     pred.valid_masks,
                     batch,
                     min_points=ev_cfg.min_instance_points,
+                    dice_weight=args.dice_weight,
                 )
+                if args.aux_weight > 0.0 and pred.aux_voxel_logits:
+                    aux_losses: list[torch.Tensor] = []
+                    for aux_v_lg in pred.aux_voxel_logits:
+                        aux_full_lg, aux_full_pr = _upsample_aux_voxel_logits(
+                            aux_v_lg, pred.valid_point_idxes, pred.point_to_voxel, batch
+                        )
+                        al, _ = hungarian_balanced_ce_loss(
+                            aux_full_lg,
+                            aux_full_pr,
+                            pred.valid_masks,
+                            batch,
+                            min_points=ev_cfg.min_instance_points,
+                            dice_weight=args.dice_weight,
+                        )
+                        aux_losses.append(al)
+                    loss = loss + args.aux_weight * torch.stack(aux_losses).mean()
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.training.gradient_clip_val)
             optimizer.step()

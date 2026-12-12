@@ -118,19 +118,25 @@ def test_train_dataloader_uses_pure_iid_global_shuffle() -> None:
     assert isinstance(loader.sampler, torch.utils.data.RandomSampler)
 
 
+@pytest.mark.parametrize("head_type", ["mask3d", "maskformer"])
 @pytest.mark.parametrize("query_level", ["voxel", "point"])
-def test_deltaflow_seg_padding_mask_isolation_and_grad(query_level: str) -> None:
+def test_deltaflow_seg_padding_mask_isolation_and_grad(head_type: str, query_level: str) -> None:
     torch.manual_seed(42)
     model = DeltaFlowSeg(
         n_slot=8,
         planes=(16, 16),
         num_layer=(1,),
         transformer_embed_dim=32,
-        n_transformer_layer=1,
+        n_transformer_layer=2,
         transformer_n_head=4,
         backbone_type="fallback",
         input_pos_enc=True,
         query_level=query_level,
+        head_type=head_type,
+        query_init="fps",
+        masked_attention=True,
+        mask_head_type="dot" if head_type == "mask3d" else "cosine",
+        mask_embed_dim=32,
     )
     model.eval()
 
@@ -145,6 +151,8 @@ def test_deltaflow_seg_padding_mask_isolation_and_grad(query_level: str) -> None
     model.train()
     out = model(PointBatch(points=[pc_small, pc_large]))
     loss = sum(m.pow(2).mean() for m in out.pred_masks)
+    if out.aux_voxel_logits:
+        loss = loss + 0.5 * sum(lg.pow(2).mean() for layer in out.aux_voxel_logits for lg in layer)
     loss.backward()
     for name, param in model.named_parameters():
         if param.requires_grad and param.grad is not None:
@@ -413,3 +421,50 @@ def test_deltaflow_seg_input_masks_preserves_full_point_eval_alignment() -> None
     # Ground-filtered points should be assigned to the dominant non-ground slot
     dom_slot = int(pred.voxel_pred_masks[0].mean(dim=1).argmax().item())
     assert (pred.pred_masks[0][:, :30].argmax(dim=0) == dom_slot).all()
+
+
+def test_mask3d_spconv_multiscale_gpu_forward_backward() -> None:
+    """Verify real 4-scale MinkUNet + Mask3DHead on GPU when spconv + CUDA are available."""
+    from trajseg.modeling.backbones import HAS_SPCONV
+
+    if not (HAS_SPCONV and torch.cuda.is_available()):
+        pytest.skip("Requires spconv + CUDA")
+
+    torch.manual_seed(9)
+    device = torch.device("cuda")
+    model = DeltaFlowSeg(
+        n_slot=16,
+        planes=(16, 32, 64, 128, 256, 256, 128, 96, 64, 64),
+        num_layer=(2, 2, 2, 2, 2, 2, 2, 2, 2),
+        transformer_embed_dim=128,
+        n_transformer_layer=8,
+        transformer_n_head=4,
+        mask_embed_dim=64,
+        backbone_type="spconv",
+        head_type="mask3d",
+        query_init="fps",
+        masked_attention=True,
+        mask_head_type="dot",
+    ).to(device)
+    model.eval()
+    pc_a = (torch.randn(500, 3, device=device) * 8.0).clamp(-40.0, 40.0)
+    pc_a[:, 2] = pc_a[:, 2].clamp(-2.0, 3.0)
+    pc_b = (torch.randn(900, 3, device=device) * 10.0).clamp(-40.0, 40.0)
+    pc_b[:, 2] = pc_b[:, 2].clamp(-2.0, 3.0)
+
+    out_alone = model(PointBatch(points=[pc_a]))
+    out_batch = model(PointBatch(points=[pc_a, pc_b]))
+    assert torch.allclose(out_alone.mask_logits[0], out_batch.mask_logits[0], atol=1e-3)
+    assert out_batch.aux_voxel_logits is None  # Eval mode skips auxiliary logits
+
+    model.train()
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        out_tr = model(PointBatch(points=[pc_a, pc_b]))
+    assert out_tr.aux_voxel_logits is not None and len(out_tr.aux_voxel_logits) == 7
+    loss = sum(m.pow(2).mean() for m in out_tr.voxel_pred_masks) + 0.1 * sum(
+        lg.pow(2).mean() for layer in out_tr.aux_voxel_logits for lg in layer
+    )
+    loss.backward()
+    for name, p in model.named_parameters():
+        if p.requires_grad and p.grad is not None:
+            assert torch.isfinite(p.grad).all(), f"Non-finite GPU grad in {name}"

@@ -1,7 +1,8 @@
-"""DeltaFlowSeg: Shared Sparse Voxel UNet + Voxel-level MaskFormer + full-point upsampling."""
+"""DeltaFlowSeg: Shared Sparse Voxel UNet + Multi-scale Mask3D/MaskFormer + full-point upsampling."""
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 
 import torch
@@ -11,7 +12,7 @@ from torch import Tensor
 
 from trajseg.core import PointBatch, SegPrediction, compute_grid_size
 from trajseg.modeling.backbones import SparseVoxelNet, build_voxel_backbone
-from trajseg.modeling.heads import MaskFormerHead
+from trajseg.modeling.heads import Mask3DHead, MaskFormerHead
 
 
 def _scatter_mean_by_index(values: Tensor, index: Tensor, num_groups: int) -> Tensor:
@@ -30,39 +31,53 @@ def _scatter_mean_by_index(values: Tensor, index: Tensor, num_groups: int) -> Te
 class DeltaFlowSeg(nn.Module):
     """Single-frame 3D point cloud instance segmentation network operating in uniform voxel space.
 
-    In default `query_level="voxel"` mode:
-    1. Raw points are encoded onto a spatially uniform 3D sparse voxel grid (`SparseVoxelNet` + `MinkUNet`).
-    2. `MaskFormerHead` cross-attends strictly to those uniform voxels and predicts per-voxel
-       masks `[K, V]` (used directly by voxel-level training losses).
-    3. Every valid raw point inherits its voxel's logits via `voxel_logits[:, point_to_voxel]`
-       for full-resolution evaluation and inference (100% consistent with training, zero
-       untrained branches, zero train/val distribution shift).
+    In default `head_type="mask3d"`, `query_level="voxel"` mode:
+    1. Raw points are encoded onto a spatially uniform 3D sparse voxel pyramid (`SparseVoxelNet` + `MinkUNet`).
+    2. `Mask3DHead` initializes spatially anchored FPS queries (+ 1 global scene query) and iteratively
+       refines them across coarse-to-fine pyramid scales (`1/16 -> 1/8 -> 1/4 -> 1/2`) via Masked
+       Cross-Attention and 3D Fourier positional encoding.
+    3. Final (and optional training auxiliary) per-voxel masks `[K, V]` are predicted against the
+       full-res `1/1` voxel feature map, then upsampled to all valid raw points via `point_to_voxel`.
     """
 
     def __init__(
         self,
         voxel_size: Sequence[float] = (0.2, 0.2, 0.2),
         point_cloud_range: Sequence[float] = (-51.2, -51.2, -3.0, 51.2, 51.2, 4.2),
-        planes: Sequence[int] = (16, 32, 64, 128, 256, 256, 128, 64, 32, 16),
+        planes: Sequence[int] = (16, 32, 64, 128, 256, 256, 128, 96, 64, 64),
         num_layer: Sequence[int] = (2, 2, 2, 2, 2, 2, 2, 2, 2),
         n_slot: int = 32,
         transformer_embed_dim: int = 256,
-        n_transformer_layer: int = 2,
+        n_transformer_layer: int = 8,
         transformer_n_head: int = 8,
         input_pos_enc: bool = True,
         mask_temperature: float = 0.07,
-        mask_embed_dim: int | None = None,
+        mask_embed_dim: int | None = 128,
         backbone_type: str = "spconv",
         query_level: str = "voxel",
+        head_type: str = "mask3d",
+        query_init: str = "fps",
+        masked_attention: bool = True,
+        mask_head_type: str = "dot",
     ) -> None:
         super().__init__()
         if query_level not in {"voxel", "point"}:
             raise ValueError(f"Unknown query_level '{query_level}'. Expected 'voxel' or 'point'.")
+        if head_type not in {"mask3d", "maskformer"}:
+            raise ValueError(f"Unknown head_type '{head_type}'. Expected 'mask3d' or 'maskformer'.")
+        if mask_head_type not in {"dot", "cosine"}:
+            raise ValueError(
+                f"Unknown mask_head_type '{mask_head_type}'. Expected 'dot' or 'cosine'."
+            )
+
         self.voxel_size = tuple(float(v) for v in voxel_size)
         self.point_cloud_range = tuple(float(v) for v in point_cloud_range)
         self.voxel_spatial_shape = compute_grid_size(self.point_cloud_range, self.voxel_size)
         self.mask_temperature = float(mask_temperature)
         self.query_level = query_level
+        self.head_type = head_type
+        self.mask_head_type = mask_head_type
+        self.n_slot = int(n_slot)
 
         point_output_ch = int(planes[0])
         voxel_output_ch = int(planes[-1])
@@ -80,18 +95,37 @@ class DeltaFlowSeg(nn.Module):
         mask_feat_dim = voxel_output_ch if query_level == "voxel" else self.combined_feature_dim
         self.mask_feat_dim = mask_feat_dim
         self.mask_embed_dim = int(mask_embed_dim) if mask_embed_dim is not None else mask_feat_dim
-        self.mf_head = MaskFormerHead(
-            n_slot=n_slot,
-            input_dim=mask_feat_dim,
-            n_transformer_layer=n_transformer_layer,
-            transformer_embed_dim=transformer_embed_dim,
-            transformer_n_head=transformer_n_head,
-            transformer_hidden_dim=transformer_embed_dim,
-            input_pos_enc=input_pos_enc,
-        )
+
+        if head_type == "mask3d":
+            scale_channels = getattr(self.backbone, "multiscale_channels", (voxel_output_ch,))
+            self.mask3d_head: Mask3DHead | None = Mask3DHead(
+                n_slot=n_slot,
+                scale_channels=scale_channels,
+                voxel_size=self.voxel_size,
+                point_cloud_range=self.point_cloud_range,
+                spatial_shape=self.voxel_spatial_shape,
+                n_transformer_layer=n_transformer_layer,
+                transformer_embed_dim=transformer_embed_dim,
+                transformer_n_head=transformer_n_head,
+                transformer_hidden_dim=transformer_embed_dim * 2,
+                query_init=query_init,
+                masked_attention=masked_attention,
+            )
+            self.mf_head: MaskFormerHead | None = None
+        else:
+            self.mask3d_head = None
+            self.mf_head = MaskFormerHead(
+                n_slot=n_slot,
+                input_dim=mask_feat_dim,
+                n_transformer_layer=n_transformer_layer,
+                transformer_embed_dim=transformer_embed_dim,
+                transformer_n_head=transformer_n_head,
+                transformer_hidden_dim=transformer_embed_dim,
+                input_pos_enc=input_pos_enc,
+            )
 
         # Optional 2-layer signed projection (NO final ReLU) so voxel/point mask features
-        # span the full signed hypersphere S^{D-1} instead of MinkUNet's post-ReLU positive cone.
+        # span the full signed space instead of MinkUNet's post-ReLU positive orthant.
         self.mask_feat_proj: nn.Module | None = (
             nn.Sequential(
                 nn.Linear(mask_feat_dim, self.mask_embed_dim),
@@ -101,21 +135,53 @@ class DeltaFlowSeg(nn.Module):
             if mask_embed_dim is not None
             else None
         )
+        self.mask_feat_norm: nn.Module | None = (
+            nn.LayerNorm(self.mask_embed_dim) if mask_head_type == "dot" else None
+        )
 
+        # In "dot" mode, output an extra scalar channel per query for permutation-equivariant
+        # per-slot logit bias (allows unused slots to cleanly suppress themselves).
+        slot_out_dim = self.mask_embed_dim + (1 if mask_head_type == "dot" else 0)
         self.object_mlp = nn.Sequential(
             nn.Conv1d(transformer_embed_dim, transformer_embed_dim, kernel_size=1),
             nn.GroupNorm(num_groups=4, num_channels=transformer_embed_dim),
             nn.ReLU(inplace=True),
-            nn.Conv1d(transformer_embed_dim, self.mask_embed_dim, kernel_size=1),
+            nn.Conv1d(transformer_embed_dim, slot_out_dim, kernel_size=1),
         )
 
-    def _decode_slots(
+    def _project_mask_features_fp32(self, raw_feats: Tensor) -> Tensor:
+        """Project voxel/point features to FP32 mask embedding space (normalized if `dot` or `cosine`)."""
+        if raw_feats.shape[0] == 0:
+            return raw_feats.new_empty((0, self.mask_embed_dim), dtype=torch.float32)
+        emb = (
+            self.mask_feat_proj(raw_feats.float())
+            if self.mask_feat_proj is not None
+            else raw_feats.float()
+        )
+        if self.mask_head_type == "dot":
+            assert self.mask_feat_norm is not None
+            return self.mask_feat_norm(emb)
+        return F.normalize(emb, dim=1, eps=1e-6)
+
+    def _compute_logits_fp32(self, slot_proj_b: Tensor, feat_emb_b: Tensor) -> Tensor:
+        """Compute `[K, N]` FP32 mask logits from `[C_out, K]` slot projection and `[N, D]` feature embeds."""
+        if feat_emb_b.shape[0] == 0:
+            return feat_emb_b.new_empty((slot_proj_b.shape[1], 0), dtype=torch.float32)
+        if self.mask_head_type == "dot":
+            q_vec = slot_proj_b[: self.mask_embed_dim, :]  # [D, K]
+            q_bias = slot_proj_b[self.mask_embed_dim :, :].transpose(0, 1)  # [K, 1]
+            return torch.einsum("ck,nc->kn", q_vec, feat_emb_b) / math.sqrt(self.mask_embed_dim) + q_bias
+        slot_norm = F.normalize(slot_proj_b, dim=0, eps=1e-6)  # [D, K]
+        return torch.einsum("ck,nc->kn", slot_norm, feat_emb_b) / self.mask_temperature
+
+    def _decode_slots_maskformer(
         self,
         token_feats_list: list[Tensor],
         token_pos_list: list[Tensor],
         feat_dim: int,
         pos_dtype: torch.dtype,
     ) -> Tensor:
+        assert self.mf_head is not None
         batch_size = len(token_feats_list)
         device = token_feats_list[0].device
         feat_dtype = token_feats_list[0].dtype
@@ -140,7 +206,7 @@ class DeltaFlowSeg(nn.Module):
             key_padding_mask[:, 0] = key_padding_mask[:, 0] & (~all_padded)
 
         slots = self.mf_head(padded_feats, padded_pos, key_padding_mask=key_padding_mask)
-        return self.object_mlp(slots.transpose(1, 2))  # [B, C_mask, K]
+        return self.object_mlp(slots.transpose(1, 2))  # [B, C_out, K]
 
     def forward(self, batch: PointBatch) -> SegPrediction:
         pc_list = batch.points
@@ -175,12 +241,22 @@ class DeltaFlowSeg(nn.Module):
             voxel_counts,
         ) = self.pc2voxel.process_batch(voxel_info_list)
 
-        backbone_voxel_feats = self.backbone(
-            voxel_feats_sp,
-            coors_batch_sp,
-            self.voxel_spatial_shape,
-            batch_size,
-        )
+        if self.head_type == "mask3d":
+            backbone_voxel_feats, multiscale_pyramid = self.backbone(
+                voxel_feats_sp,
+                coors_batch_sp,
+                self.voxel_spatial_shape,
+                batch_size,
+                return_multiscale=True,
+            )
+        else:
+            backbone_voxel_feats = self.backbone(
+                voxel_feats_sp,
+                coors_batch_sp,
+                self.voxel_spatial_shape,
+                batch_size,
+            )
+            multiscale_pyramid = []
 
         # 2. Compute exact per-voxel mean 3D coordinates & split voxel outputs per sample
         voxel_feats_per_sample: list[Tensor] = []
@@ -219,11 +295,11 @@ class DeltaFlowSeg(nn.Module):
         max_voxels = max(voxel_counts, default=0)
         if max_voxels == 0:
             zero_logits = [
-                torch.zeros((self.mf_head.n_slot, pc.shape[0]), dtype=dtype, device=device)
+                torch.zeros((self.n_slot, pc.shape[0]), dtype=dtype, device=device)
                 for pc in pc_list
             ]
             empty_v_masks = [
-                torch.empty((self.mf_head.n_slot, 0), dtype=dtype, device=device) for _ in pc_list
+                torch.empty((self.n_slot, 0), dtype=dtype, device=device) for _ in pc_list
             ]
             return SegPrediction(
                 mask_logits=zero_logits,
@@ -235,34 +311,71 @@ class DeltaFlowSeg(nn.Module):
                 voxel_pred_masks=empty_v_masks,
                 point_to_voxel=point_to_voxel_list,
                 valid_point_idxes=valid_point_idxes_list,
+                aux_voxel_logits=None,
             )
 
-        # 3. Decode object slots
-        if self.query_level == "voxel":
-            slot_proj = self._decode_slots(
-                voxel_feats_per_sample,
-                voxel_pos_per_sample,
-                feat_dim=self.voxel_output_ch,
-                pos_dtype=dtype,
+        # 3. Decode object slots & predict per-voxel / per-point masks in FP32
+        aux_voxel_logits: list[list[Tensor]] | None = None
+        final_voxel_logits_list: list[Tensor] | None = None
+
+        if self.head_type == "mask3d":
+            assert self.mask3d_head is not None
+            with torch.amp.autocast(device_type=device.type, enabled=False):
+                if self.query_level == "voxel":
+                    v_embeds_per_sample = [
+                        self._project_mask_features_fp32(vf) for vf in voxel_feats_per_sample
+                    ]
+                else:
+                    v_embeds_per_sample = [
+                        self._project_mask_features_fp32(
+                            _scatter_mean_by_index(point_features_list[b], point_to_voxel_list[b], voxel_counts[b])
+                        )
+                        for b in range(batch_size)
+                    ]
+
+            def _predict_voxel_logits(queries: Tensor) -> list[Tensor]:
+                with torch.amp.autocast(device_type=device.type, enabled=False):
+                    q_proj = self.object_mlp(queries.float().transpose(1, 2))  # [B, C_out, K]
+                    return [
+                        self._compute_logits_fp32(q_proj[b], v_embeds_per_sample[b])
+                        for b in range(batch_size)
+                    ]
+
+            final_queries, aux_list, final_voxel_logits_list = self.mask3d_head(
+                scales=multiscale_pyramid,
+                full_coors_bxyz=coors_batch_sp,
+                voxel_counts=voxel_counts,
+                batch_size=batch_size,
+                predict_voxel_logits_fn=_predict_voxel_logits,
             )
+            aux_voxel_logits = aux_list if aux_list else None
+            with torch.amp.autocast(device_type=device.type, enabled=False):
+                slot_proj_f32 = self.object_mlp(final_queries.float().transpose(1, 2))
         else:
-            slot_proj = self._decode_slots(
-                point_features_list,
-                [info["points"] for info in voxel_info_list],
-                feat_dim=self.combined_feature_dim,
-                pos_dtype=dtype,
-            )
+            if self.query_level == "voxel":
+                slot_proj = self._decode_slots_maskformer(
+                    voxel_feats_per_sample,
+                    voxel_pos_per_sample,
+                    feat_dim=self.voxel_output_ch,
+                    pos_dtype=dtype,
+                )
+            else:
+                slot_proj = self._decode_slots_maskformer(
+                    point_features_list,
+                    [info["points"] for info in voxel_info_list],
+                    feat_dim=self.combined_feature_dim,
+                    pos_dtype=dtype,
+                )
+            slot_proj_f32 = slot_proj.float()
 
         # 4. Compute per-voxel masks (for uniform voxel losses) & upsample to full-resolution points
-        # Run final cosine projection & softmax in FP32 so probabilities/logits avoid 7-bit BF16 quantization.
-        num_slots = slot_proj.shape[2]
+        num_slots = slot_proj_f32.shape[2]
         out_logits: list[Tensor] = []
         out_probs: list[Tensor] = []
         out_valid: list[Tensor] = []
         out_voxel_probs: list[Tensor] = []
 
         with torch.amp.autocast(device_type=device.type, enabled=False):
-            slot_proj_f32 = slot_proj.float()
             for b in range(batch_size):
                 n_orig = pc_list[b].shape[0]
                 full_logits = torch.zeros((num_slots, n_orig), dtype=torch.float32, device=device)
@@ -270,19 +383,14 @@ class DeltaFlowSeg(nn.Module):
                 p2v = point_to_voxel_list[b]
                 valid_idx = valid_point_idxes_list[b]
 
-                slot_norm = F.normalize(slot_proj_f32[b], dim=0, eps=1e-6)  # [D_embed, K]
                 if self.query_level == "voxel":
-                    v_feats = voxel_feats_per_sample[b]
-                    if v_feats.shape[0] > 0:
-                        v_embed = (
-                            self.mask_feat_proj(v_feats.float())
-                            if self.mask_feat_proj is not None
-                            else v_feats.float()
-                        )
-                        v_norm = F.normalize(v_embed, dim=1, eps=1e-6)
-                        v_logits = (
-                            torch.einsum("ck,vc->kv", slot_norm, v_norm) / self.mask_temperature
-                        )
+                    if final_voxel_logits_list is not None:
+                        v_logits = final_voxel_logits_list[b]
+                    else:
+                        v_embed = self._project_mask_features_fp32(voxel_feats_per_sample[b])
+                        v_logits = self._compute_logits_fp32(slot_proj_f32[b], v_embed)
+
+                    if v_logits.shape[1] > 0:
                         v_probs = F.softmax(v_logits, dim=0)
                         # Upsample exact voxel logits to every original valid point
                         full_logits[:, valid_idx] = v_logits[:, p2v]
@@ -299,15 +407,8 @@ class DeltaFlowSeg(nn.Module):
                 else:
                     comb_b = point_features_list[b]
                     if comb_b.shape[0] > 0:
-                        p_embed = (
-                            self.mask_feat_proj(comb_b.float())
-                            if self.mask_feat_proj is not None
-                            else comb_b.float()
-                        )
-                        f_norm = F.normalize(p_embed, dim=1, eps=1e-6)
-                        p_logits = (
-                            torch.einsum("ck,nc->kn", slot_norm, f_norm) / self.mask_temperature
-                        )
+                        p_embed = self._project_mask_features_fp32(comb_b)
+                        p_logits = self._compute_logits_fp32(slot_proj_f32[b], p_embed)
                         full_logits[:, valid_idx] = p_logits
                         valid_mask[valid_idx] = True
                         p_probs = F.softmax(p_logits, dim=0)
@@ -330,4 +431,5 @@ class DeltaFlowSeg(nn.Module):
             voxel_pred_masks=out_voxel_probs,
             point_to_voxel=point_to_voxel_list,
             valid_point_idxes=valid_point_idxes_list,
+            aux_voxel_logits=aux_voxel_logits,
         )

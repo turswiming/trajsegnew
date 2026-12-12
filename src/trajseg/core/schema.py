@@ -53,6 +53,10 @@ class ModelConfig:
     type: str = MISSING
     backbone: str = MISSING
     query_level: str = MISSING
+    head_type: str = MISSING
+    query_init: str = MISSING
+    masked_attention: bool = MISSING
+    mask_head_type: str = MISSING
     voxel_size: list[float] = MISSING
     planes: list[int] = MISSING
     num_layer: list[int] = MISSING
@@ -73,6 +77,18 @@ class ModelConfig:
         if self.query_level not in {"voxel", "point"}:
             raise ValueError(
                 f"Unknown model.query_level '{self.query_level}'. Expected 'voxel' or 'point'."
+            )
+        if self.head_type not in {"mask3d", "maskformer"}:
+            raise ValueError(
+                f"Unknown model.head_type '{self.head_type}'. Expected 'mask3d' or 'maskformer'."
+            )
+        if self.query_init not in {"fps", "learned"}:
+            raise ValueError(
+                f"Unknown model.query_init '{self.query_init}'. Expected 'fps' or 'learned'."
+            )
+        if self.mask_head_type not in {"dot", "cosine"}:
+            raise ValueError(
+                f"Unknown model.mask_head_type '{self.mask_head_type}'. Expected 'dot' or 'cosine'."
             )
         if len(self.voxel_size) != 3 or any(v <= 0 for v in self.voxel_size):
             raise ValueError(f"model.voxel_size must be 3 positive floats, got {self.voxel_size}")

@@ -32,6 +32,10 @@ def build_model(config: ExperimentConfig) -> DeltaFlowSeg:
         mask_embed_dim=m.mask_embed_dim,
         backbone_type=m.backbone,
         query_level=m.query_level,
+        head_type=m.head_type,
+        query_init=m.query_init,
+        masked_attention=m.masked_attention,
+        mask_head_type=m.mask_head_type,
     )
 
 

@@ -72,6 +72,7 @@ class SegPrediction:
     voxel_pred_masks: list[Tensor]   # Per-voxel slot probabilities [K, V_b]
     point_to_voxel: list[Tensor]     # Inverse map from valid points -> voxel index [M_b]
     valid_point_idxes: list[Tensor]  # Indices of valid points inside original cloud [M_b]
+    aux_voxel_logits: list[list[Tensor]] | None = None  # Intermediate decoder layers [L-1][B] -> [K, V_b]
 
     @property
     def batch_size(self) -> int:

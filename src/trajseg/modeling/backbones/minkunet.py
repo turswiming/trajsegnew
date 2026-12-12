@@ -31,6 +31,8 @@ class FallbackVoxelBackbone(nn.Module):
 
     def __init__(self, in_channels: int, out_channels: int, hidden_channels: int = 64) -> None:
         super().__init__()
+        self.out_channels = int(out_channels)
+        self.multiscale_channels: tuple[int, ...] = (self.out_channels,)
         self.net = nn.Sequential(
             nn.Linear(in_channels, hidden_channels),
             nn.LayerNorm(hidden_channels),
@@ -49,11 +51,18 @@ class FallbackVoxelBackbone(nn.Module):
         coors_bxyz: Tensor,
         spatial_shape: Sequence[int],
         batch_size: int,
-    ) -> Tensor:
-        del coors_bxyz, spatial_shape, batch_size
+        return_multiscale: bool = False,
+    ) -> Tensor | tuple[Tensor, list[tuple[Tensor, Tensor, int]]]:
+        del spatial_shape, batch_size
         if voxel_feats.shape[0] == 0:
-            return voxel_feats.new_empty((0, self.net[-3].out_features))
-        return self.net(voxel_feats)
+            empty = voxel_feats.new_empty((0, self.out_channels))
+            if return_multiscale:
+                return empty, [(empty, coors_bxyz, 1)]
+            return empty
+        out = self.net(voxel_feats)
+        if return_multiscale:
+            return out, [(out, coors_bxyz, 1)]
+        return out
 
 
 if HAS_SPCONV:
@@ -229,6 +238,13 @@ if HAS_SPCONV:
             self.up4 = nn.ModuleList([BasicDeconvolutionBlock(cs[7], cs[8], ks=2, indice_key="subm1")])
             self.in_channels = cs[8] + cs[0] * self.block.expansion
             self.up4.append(nn.Sequential(*self._make_layer(self.block, cs[8], num_layer[7])))
+            # Coarse-to-fine multi-scale decoder feature channels: x4 (1/16), y1 (1/8), y2 (1/4), y3 (1/2)
+            self.multiscale_channels: tuple[int, ...] = (
+                int(cs[4]),
+                int(cs[5]),
+                int(cs[6]),
+                int(cs[7]),
+            )
 
         def _make_layer(self, block, out_channels: int, num_block: int, stride: int = 1) -> list[nn.Module]:
             layers = [block(self.in_channels, out_channels, stride=stride)]
@@ -243,7 +259,8 @@ if HAS_SPCONV:
             coors_bxyz: Tensor,
             spatial_shape: Sequence[int],
             batch_size: int,
-        ) -> Tensor:
+            return_multiscale: bool = False,
+        ) -> Tensor | tuple[Tensor, list[tuple[Tensor, Tensor, int]]]:
             sp_tensor = spconv.SparseConvTensor(
                 voxel_feats.contiguous(),
                 coors_bxyz.contiguous(),
@@ -267,6 +284,14 @@ if HAS_SPCONV:
 
             y4 = self.up4[0](y3)
             y4 = self.up4[1](y4.replace_feature(torch.cat([y4.features, x.features], dim=1)))
+            if return_multiscale:
+                pyramid = [
+                    (x4.features, x4.indices, 16),
+                    (y1.features, y1.indices, 8),
+                    (y2.features, y2.indices, 4),
+                    (y3.features, y3.indices, 2),
+                ]
+                return y4.features, pyramid
             return y4.features
 else:
     MinkUNet = None  # type: ignore[assignment]
