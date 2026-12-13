@@ -9,7 +9,7 @@ data:
   val_dir: "data/av2_seg/seg_val"
   max_train_samples: null  # null for full dataset, or integer cap for smoke tests
   max_val_samples: null    # null for full dataset, or integer cap for smoke tests
-  num_segments: 32
+  num_segments: 64
   # Shared spatial bounds [x_min, y_min, z_min, x_max, y_max, z_max] for Dataset & Voxelizer
   point_cloud_range: [-51.2, -51.2, -3.0, 51.2, 51.2, 4.2]
   h5_cache_size: 128
@@ -25,17 +25,17 @@ model:
   masked_attention: false  # Dynamic 3D centroid q_pos focuses smoothly without hard-mask lock-in
   mask_head_type: "cosine_bias"  # "cosine_bias" (learnable temp + per-slot bias), "dot", or "cosine"
   voxel_size: [0.2, 0.2, 0.2]
-  planes: [16, 32, 64, 128, 256, 256, 128, 96, 64, 64]
-  num_layer: [2, 2, 2, 2, 2, 2, 2, 2, 2]
+  planes: [64, 64, 96, 128, 256, 256, 128, 96, 96, 128]
+  num_layer: [2, 1, 2, 1, 1, 2, 2, 2]
   transformer_embed_dim: 256
   n_transformer_layer: 6  # 2 full coarse-to-fine cycles across y1(1/8) -> y2(1/4) -> y3(1/2)
   transformer_n_head: 8
   input_pos_enc: true
   mask_temperature: 0.07
-  mask_embed_dim: 128   # 2-layer signed projection MLP (no final ReLU) on top of 64-ch MinkUNet y4
-  vfe_mode: "mean"      # "mean", "max", or "max_mean" (intra-voxel Max + Mean PointNet pooling)
-  vfe_layers: 1         # Number of intra-voxel PointNet layers (1 = fast PFN, 2 = 2-layer PointNet VFE)
-  bottleneck_attn: false  # Optional per-scene global Flash Self-Attention at MinkUNet 1/8 & 1/16 bottlenecks
+  mask_embed_dim: 128   # 2-layer LN+GELU signed projection MLP on top of 128-ch MinkUNet y4
+  vfe_mode: "max_mean"  # 2-layer Cartesian intra-voxel Max + Mean PointNet pooling
+  vfe_layers: 2         # 2-layer intra-voxel PointNet VFE (64, 64)
+  bottleneck_attn: true # Normalized per-scene global Flash Self-Attention at MinkUNet 1/8 & 1/16 bottlenecks
 
 training:
   batch_size: 12
