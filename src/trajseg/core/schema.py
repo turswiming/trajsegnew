@@ -66,6 +66,9 @@ class ModelConfig:
     input_pos_enc: bool = MISSING
     mask_temperature: float = MISSING
     mask_embed_dim: int | None = MISSING
+    vfe_mode: str = MISSING
+    vfe_layers: int = MISSING
+    bottleneck_attn: bool = MISSING
 
     def validate(self) -> None:
         if self.type != "deltaflow_seg":
@@ -105,6 +108,12 @@ class ModelConfig:
             raise ValueError(f"model.mask_temperature must be > 0, got {self.mask_temperature}")
         if self.mask_embed_dim is not None and self.mask_embed_dim < 4:
             raise ValueError(f"model.mask_embed_dim must be >= 4, got {self.mask_embed_dim}")
+        if self.vfe_mode not in {"mean", "max", "max_mean"}:
+            raise ValueError(
+                f"Unknown model.vfe_mode '{self.vfe_mode}'. Expected 'mean', 'max', or 'max_mean'."
+            )
+        if self.vfe_layers < 1 or self.vfe_layers > 4:
+            raise ValueError(f"model.vfe_layers must be in [1, 4], got {self.vfe_layers}")
 
 
 @dataclass

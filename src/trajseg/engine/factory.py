@@ -36,6 +36,9 @@ def build_model(config: ExperimentConfig) -> DeltaFlowSeg:
         query_init=m.query_init,
         masked_attention=m.masked_attention,
         mask_head_type=m.mask_head_type,
+        vfe_mode=m.vfe_mode,
+        vfe_layers=m.vfe_layers,
+        bottleneck_attn=m.bottleneck_attn,
     )
 
 

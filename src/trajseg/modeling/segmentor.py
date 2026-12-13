@@ -59,6 +59,9 @@ class DeltaFlowSeg(nn.Module):
         query_init: str = "learned",
         masked_attention: bool = True,
         mask_head_type: str = "cosine_bias",
+        vfe_mode: str = "mean",
+        vfe_layers: int = 1,
+        bottleneck_attn: bool = False,
     ) -> None:
         super().__init__()
         if query_level not in {"voxel", "point"}:
@@ -70,6 +73,10 @@ class DeltaFlowSeg(nn.Module):
                 f"Unknown mask_head_type '{mask_head_type}'. "
                 "Expected 'cosine_bias', 'dot', or 'cosine'."
             )
+        if vfe_mode not in {"mean", "max", "max_mean"}:
+            raise ValueError(f"Unknown vfe_mode '{vfe_mode}'. Expected 'mean', 'max', or 'max_mean'.")
+        if int(vfe_layers) < 1:
+            raise ValueError(f"vfe_layers must be >= 1, got {vfe_layers}")
 
         self.voxel_size = tuple(float(v) for v in voxel_size)
         self.point_cloud_range = tuple(float(v) for v in point_cloud_range)
@@ -90,8 +97,15 @@ class DeltaFlowSeg(nn.Module):
             grid_size_xyz=self.voxel_spatial_shape,
             point_cloud_range=self.point_cloud_range,
             feat_channels=point_output_ch,
+            vfe_channels=(point_output_ch,) * int(vfe_layers),
+            vfe_mode=vfe_mode,  # type: ignore[arg-type]
         )
-        self.backbone = build_voxel_backbone(planes, num_layer, backbone_type=backbone_type)
+        self.backbone = build_voxel_backbone(
+            planes,
+            num_layer,
+            backbone_type=backbone_type,
+            bottleneck_attn=bottleneck_attn,
+        )
 
         mask_feat_dim = voxel_output_ch if query_level == "voxel" else self.combined_feature_dim
         self.mask_feat_dim = mask_feat_dim

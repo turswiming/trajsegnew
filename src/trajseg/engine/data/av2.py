@@ -55,6 +55,7 @@ class SegTrainDataset(Dataset):
         self.files = sorted(glob.glob(os.path.join(self.data_dir, "*_trajectories.h5")))
         self.items: list[tuple[str, str]] = []
         self._h5_cache = H5HandleCache(max_open=h5_cache_size)
+        self._packed_ng_cache: dict[int, tuple[np.ndarray, int]] = {}
 
         index_file = os.path.join(self.data_dir, "index_train.pkl")
         if os.path.exists(index_file):
@@ -160,6 +161,7 @@ class SegValDataset(Dataset):
         )
         self.items: list[tuple[str, str]] = []
         self._h5_cache = H5HandleCache(max_open=h5_cache_size)
+        self._packed_ng_cache: dict[int, tuple[np.ndarray, int]] = {}
 
         index_file = os.path.join(self.data_dir, "index_eval.pkl")
         if os.path.exists(index_file):
@@ -210,6 +212,11 @@ class SegValDataset(Dataset):
         if self._ground_filter is not None:
             # Keep full raw point cloud for 100% fair OGC evaluation on official eval_mask,
             # while passing `input_mask` so the model only voxelizes & attends to non-ground points.
-            ng_mask = self._ground_filter.non_ground_mask(points)
+            cached = self._packed_ng_cache.get(idx)
+            if cached is not None and cached[1] == points.shape[0]:
+                ng_mask = np.unpackbits(cached[0], count=cached[1]).astype(bool)
+            else:
+                ng_mask = self._ground_filter.non_ground_mask(points)
+                self._packed_ng_cache[idx] = (np.packbits(ng_mask), int(points.shape[0]))
             sample["input_mask"] = torch.from_numpy(np.ascontiguousarray(ng_mask)).bool()
         return sample

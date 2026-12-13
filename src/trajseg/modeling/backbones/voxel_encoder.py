@@ -53,9 +53,13 @@ class DynamicPillarFeatureNet(nn.Module):
         with_cluster_center: bool = True,
         with_voxel_center: bool = True,
         with_distance: bool = False,
-        mode: Literal["mean", "max"] = "mean",
+        mode: Literal["mean", "max", "max_mean"] = "mean",
     ) -> None:
         super().__init__()
+        if mode not in {"mean", "max", "max_mean"}:
+            raise ValueError(f"Unsupported VFE mode '{mode}'. Expected 'mean', 'max', or 'max_mean'.")
+        if not feat_channels:
+            raise ValueError("DynamicPillarFeatureNet requires at least one channel in feat_channels.")
         self.with_cluster_center = with_cluster_center
         self.with_voxel_center = with_voxel_center
         self.with_distance = with_distance
@@ -74,19 +78,33 @@ class DynamicPillarFeatureNet(nn.Module):
         if with_distance:
             decorated_in += 1
 
-        channels = [decorated_in, *feat_channels]
+        bn_eps = 1e-5 if mode == "max_mean" else 1e-3
+        bn_mom = 0.1 if mode == "max_mean" else 0.01
+        fanout_mult = 3 if mode == "max_mean" else 2
+
+        channels = [decorated_in, *(int(c) for c in feat_channels)]
         layers: list[nn.Module] = []
         for i in range(len(channels) - 1):
-            in_ch = channels[i] if i == 0 else channels[i] * 2
+            in_ch = channels[i] if i == 0 else channels[i] * fanout_mult
             out_ch = channels[i + 1]
             layers.append(
                 nn.Sequential(
                     nn.Linear(in_ch, out_ch, bias=False),
-                    nn.BatchNorm1d(out_ch, eps=1e-3, momentum=0.01),
+                    nn.BatchNorm1d(out_ch, eps=bn_eps, momentum=bn_mom),
                     nn.ReLU(inplace=True),
                 )
             )
         self.pfn_layers = nn.ModuleList(layers)
+        last_ch = channels[-1]
+        self.voxel_out_proj: nn.Sequential | None = (
+            nn.Sequential(
+                nn.Linear(last_ch * 2, last_ch, bias=False),
+                nn.BatchNorm1d(last_ch, eps=bn_eps, momentum=bn_mom),
+                nn.ReLU(inplace=True),
+            )
+            if mode == "max_mean"
+            else None
+        )
 
     @staticmethod
     def _apply_pfn_layer(pfn: nn.Sequential, x: Tensor) -> Tensor:
@@ -164,14 +182,38 @@ class DynamicPillarFeatureNet(nn.Module):
 
         for idx, pfn in enumerate(self.pfn_layers):
             point_feats = self._apply_pfn_layer(pfn, x)
-            voxel_feats, unique_coors, point_to_voxel = dynamic_scatter(
-                point_feats,
-                voxel_coords_zyx,
-                reduce=self.mode,
-                precomputed_unique=precomputed,
-            )
-            if idx != len(self.pfn_layers) - 1:
-                x = torch.cat([point_feats, voxel_feats[point_to_voxel]], dim=1)
+            is_last = idx == len(self.pfn_layers) - 1
+            if self.mode == "max_mean":
+                v_mean, unique_coors, point_to_voxel = dynamic_scatter(
+                    point_feats,
+                    voxel_coords_zyx,
+                    reduce="mean",
+                    precomputed_unique=precomputed,
+                )
+                v_max, _, _ = dynamic_scatter(
+                    point_feats,
+                    voxel_coords_zyx,
+                    reduce="max",
+                    precomputed_unique=precomputed,
+                )
+                if not is_last:
+                    x = torch.cat(
+                        [point_feats, v_mean[point_to_voxel], v_max[point_to_voxel]], dim=1
+                    )
+                else:
+                    assert self.voxel_out_proj is not None
+                    voxel_feats = self._apply_pfn_layer(
+                        self.voxel_out_proj, torch.cat([v_mean, v_max], dim=1)
+                    )
+            else:
+                voxel_feats, unique_coors, point_to_voxel = dynamic_scatter(
+                    point_feats,
+                    voxel_coords_zyx,
+                    reduce=self.mode,
+                    precomputed_unique=precomputed,
+                )
+                if not is_last:
+                    x = torch.cat([point_feats, voxel_feats[point_to_voxel]], dim=1)
 
         return voxel_feats, unique_coors, point_feats, point_to_voxel
 
@@ -208,21 +250,60 @@ class DynamicPillarFeatureNet(nn.Module):
         for idx, pfn in enumerate(self.pfn_layers):
             p_cat = self._apply_pfn_layer(pfn, x_cat)
             p_splits = torch.split(p_cat, non_empty_counts, dim=0)
+            is_last = idx == len(self.pfn_layers) - 1
             next_parts: list[Tensor] = []
             results_non_empty = []
-            for local_i, sample_i in enumerate(non_empty):
-                p_feats = p_splits[local_i]
-                v_feats, unique_coors, p2v = dynamic_scatter(
-                    p_feats,
-                    coords_zyx_list[sample_i],
-                    reduce=self.mode,
-                    precomputed_unique=precomputed_list[local_i],
-                )
-                results_non_empty.append((v_feats, unique_coors, p_feats, p2v))
-                if idx != len(self.pfn_layers) - 1:
-                    next_parts.append(torch.cat([p_feats, v_feats[p2v]], dim=1))
-            if idx != len(self.pfn_layers) - 1:
-                x_cat = torch.cat(next_parts, dim=0)
+
+            if self.mode == "max_mean":
+                v_cat_parts: list[Tensor] = []
+                v_counts: list[int] = []
+                meta_parts: list[tuple[Tensor, Tensor, Tensor]] = []
+                for local_i, sample_i in enumerate(non_empty):
+                    p_feats = p_splits[local_i]
+                    v_mean, unique_coors, p2v = dynamic_scatter(
+                        p_feats,
+                        coords_zyx_list[sample_i],
+                        reduce="mean",
+                        precomputed_unique=precomputed_list[local_i],
+                    )
+                    v_max, _, _ = dynamic_scatter(
+                        p_feats,
+                        coords_zyx_list[sample_i],
+                        reduce="max",
+                        precomputed_unique=precomputed_list[local_i],
+                    )
+                    if not is_last:
+                        next_parts.append(torch.cat([p_feats, v_mean[p2v], v_max[p2v]], dim=1))
+                    else:
+                        v_cat_parts.append(torch.cat([v_mean, v_max], dim=1))
+                        v_counts.append(int(unique_coors.shape[0]))
+                        meta_parts.append((unique_coors, p_feats, p2v))
+                if not is_last:
+                    x_cat = torch.cat(next_parts, dim=0)
+                else:
+                    assert self.voxel_out_proj is not None
+                    v_proj_all = self._apply_pfn_layer(
+                        self.voxel_out_proj, torch.cat(v_cat_parts, dim=0)
+                    )
+                    v_proj_splits = torch.split(v_proj_all, v_counts, dim=0)
+                    for v_feats, (unique_coors, p_feats, p2v) in zip(
+                        v_proj_splits, meta_parts, strict=True
+                    ):
+                        results_non_empty.append((v_feats, unique_coors, p_feats, p2v))
+            else:
+                for local_i, sample_i in enumerate(non_empty):
+                    p_feats = p_splits[local_i]
+                    v_feats, unique_coors, p2v = dynamic_scatter(
+                        p_feats,
+                        coords_zyx_list[sample_i],
+                        reduce=self.mode,
+                        precomputed_unique=precomputed_list[local_i],
+                    )
+                    results_non_empty.append((v_feats, unique_coors, p_feats, p2v))
+                    if not is_last:
+                        next_parts.append(torch.cat([p_feats, v_feats[p2v]], dim=1))
+                if not is_last:
+                    x_cat = torch.cat(next_parts, dim=0)
 
         non_empty_map = dict(zip(non_empty, results_non_empty, strict=True))
         out: list[tuple[Tensor, Tensor, Tensor, Tensor]] = []
@@ -250,18 +331,27 @@ class SparseVoxelNet(nn.Module):
         grid_size_xyz: Sequence[int],
         point_cloud_range: Sequence[float],
         feat_channels: int,
+        vfe_channels: Sequence[int] | None = None,
+        vfe_mode: Literal["mean", "max", "max_mean"] = "mean",
     ) -> None:
         super().__init__()
+        resolved_channels = (
+            tuple(int(c) for c in vfe_channels) if vfe_channels is not None else (int(feat_channels),)
+        )
+        if resolved_channels[-1] != int(feat_channels):
+            raise ValueError(
+                f"vfe_channels[-1] ({resolved_channels[-1]}) must match feat_channels ({feat_channels})."
+            )
         self.voxelizer = DynamicVoxelizer(voxel_size, point_cloud_range)
         self.feature_net = DynamicPillarFeatureNet(
             in_channels=3,
             voxel_size=voxel_size,
             point_cloud_range=point_cloud_range,
-            feat_channels=(feat_channels,),
-            mode="mean",
+            feat_channels=resolved_channels,
+            mode=vfe_mode,
         )
         self.voxel_spatial_shape = [int(v) for v in grid_size_xyz]
-        self.num_feature = feat_channels
+        self.num_feature = int(feat_channels)
 
     def process_batch(
         self,

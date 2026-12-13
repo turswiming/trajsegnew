@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import math
 import os
 from collections.abc import Sequence
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch import Tensor
 
 # On Debian/Ubuntu (e.g., Google Colab), wheels live under `dist-packages` instead of
@@ -24,6 +26,113 @@ try:
 except ImportError:
     spconv = None
     HAS_SPCONV = False
+
+
+class SparseGlobalAttentionBlock(nn.Module):
+    """Per-scene global Flash Self-Attention block for low-resolution sparse UNet bottlenecks.
+
+    Operates only on coarse active voxels (e.g. `1/8` ~1.5k tokens, `1/16` ~500 tokens per scene)
+    with 6-band 3D Cartesian Fourier positional encoding added to Q/K and LayerScale-gated
+    residuals so step-0 features preserve MinkUNet's BatchNorm statistics while receiving
+    full gradients from step 1.
+    """
+
+    def __init__(
+        self,
+        channels: int,
+        num_heads: int = 8,
+        num_pe_bands: int = 6,
+        mlp_ratio: float = 2.0,
+        layerscale_init: float = 1e-3,
+    ) -> None:
+        super().__init__()
+        self.channels = int(channels)
+        resolved_heads = math.gcd(self.channels, int(num_heads))
+        self.num_heads = max(1, resolved_heads)
+        self.head_dim = self.channels // self.num_heads
+        self.num_pe_bands = int(num_pe_bands)
+
+        freqs = (2.0 ** torch.arange(self.num_pe_bands, dtype=torch.float32)) * math.pi
+        self.register_buffer("freqs", freqs, persistent=False)
+
+        raw_pe_dim = 3 * (1 + 2 * self.num_pe_bands)
+        self.pos_mlp = nn.Sequential(
+            nn.Linear(raw_pe_dim, self.channels),
+            nn.GELU(),
+            nn.Linear(self.channels, self.channels),
+        )
+
+        self.norm1 = nn.LayerNorm(self.channels)
+        self.q_proj = nn.Linear(self.channels, self.channels, bias=False)
+        self.k_proj = nn.Linear(self.channels, self.channels, bias=False)
+        self.v_proj = nn.Linear(self.channels, self.channels, bias=False)
+        self.out_proj = nn.Linear(self.channels, self.channels, bias=False)
+        self.gamma_attn = nn.Parameter(
+            torch.full((self.channels,), float(layerscale_init), dtype=torch.float32)
+        )
+
+        hidden_dim = max(self.channels, int(round(self.channels * mlp_ratio)))
+        self.norm2 = nn.LayerNorm(self.channels)
+        self.ffn = nn.Sequential(
+            nn.Linear(self.channels, hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, self.channels),
+        )
+        self.gamma_ffn = nn.Parameter(
+            torch.full((self.channels,), float(layerscale_init), dtype=torch.float32)
+        )
+
+    def _encode_pos(self, coors_bxyz: Tensor, spatial_shape: Sequence[int], dtype: torch.dtype) -> Tensor:
+        sp_dims = torch.tensor(
+            [max(int(s), 1) for s in spatial_shape],
+            device=coors_bxyz.device,
+            dtype=torch.float32,
+        )
+        norm_xyz = 2.0 * (coors_bxyz[:, 1:4].to(torch.float32) + 0.5) / sp_dims - 1.0
+        norm_xyz = norm_xyz.clamp(-1.5, 1.5)
+        angles = norm_xyz.unsqueeze(-1) * self.freqs  # [M, 3, num_pe_bands]
+        pe_raw = torch.cat(
+            [norm_xyz, torch.sin(angles).flatten(1), torch.cos(angles).flatten(1)],
+            dim=-1,
+        )
+        return self.pos_mlp(pe_raw.to(dtype=dtype))
+
+    def forward(
+        self,
+        feats: Tensor,
+        coors_bxyz: Tensor,
+        spatial_shape: Sequence[int],
+        batch_size: int,
+    ) -> Tensor:
+        n_tok = int(feats.shape[0])
+        if n_tok == 0:
+            return feats
+
+        h = self.norm1(feats)
+        pos = self._encode_pos(coors_bxyz, spatial_shape, dtype=h.dtype)
+        hp = h + pos
+        q_all = self.q_proj(hp)
+        k_all = self.k_proj(hp)
+        v_all = self.v_proj(h)
+
+        attn_cat = q_all.new_zeros((n_tok, self.channels))
+        batch_ids = coors_bxyz[:, 0]
+        for b in range(int(batch_size)):
+            idx_b = torch.nonzero(batch_ids == b, as_tuple=False).squeeze(-1)
+            m_b = int(idx_b.numel())
+            if m_b == 0:
+                continue
+            qb = q_all[idx_b].view(1, m_b, self.num_heads, self.head_dim).transpose(1, 2)
+            kb = k_all[idx_b].view(1, m_b, self.num_heads, self.head_dim).transpose(1, 2)
+            vb = v_all[idx_b].view(1, m_b, self.num_heads, self.head_dim).transpose(1, 2)
+            ab = F.scaled_dot_product_attention(qb, kb, vb)
+            attn_cat[idx_b] = ab.transpose(1, 2).reshape(m_b, self.channels)
+
+        attn_out = self.out_proj(attn_cat)
+        x = feats + (self.gamma_attn.to(dtype=attn_out.dtype) * attn_out).to(dtype=feats.dtype)
+        ffn_out = self.ffn(self.norm2(x))
+        x = x + (self.gamma_ffn.to(dtype=ffn_out.dtype) * ffn_out).to(dtype=feats.dtype)
+        return x
 
 
 class FallbackVoxelBackbone(nn.Module):
@@ -184,11 +293,13 @@ if HAS_SPCONV:
             self,
             cs: Sequence[int] = (16, 32, 64, 128, 256, 256, 128, 64, 32, 16),
             num_layer: Sequence[int] = (2, 2, 2, 2, 2, 2, 2, 2, 2),
+            bottleneck_attn: bool = False,
         ) -> None:
             super().__init__()
             inc = cs[0]
             cs = list(cs[1:])
             self.block = ResidualBlock
+            self.bottleneck_attn = bool(bottleneck_attn)
 
             self.conv_input = spconv.SparseSequential(
                 spconv.SubMConv3d(
@@ -218,9 +329,15 @@ if HAS_SPCONV:
                 BasicConvolutionBlock(self.in_channels, self.in_channels, ks=2, stride=2, indice_key="subm3"),
                 *self._make_layer(self.block, cs[3], num_layer[2]),
             )
+            self.bottleneck_attn_x3: SparseGlobalAttentionBlock | None = (
+                SparseGlobalAttentionBlock(cs[3], num_heads=8) if self.bottleneck_attn else None
+            )
             self.stage4 = nn.Sequential(
                 BasicConvolutionBlock(self.in_channels, self.in_channels, ks=2, stride=2, indice_key="subm4"),
                 *self._make_layer(self.block, cs[4], num_layer[3]),
+            )
+            self.bottleneck_attn_x4: SparseGlobalAttentionBlock | None = (
+                SparseGlobalAttentionBlock(cs[4], num_heads=8) if self.bottleneck_attn else None
             )
 
             self.up1 = nn.ModuleList([BasicDeconvolutionBlock(self.in_channels, cs[5], ks=2, indice_key="subm4")])
@@ -271,7 +388,15 @@ if HAS_SPCONV:
             x1 = self.stage1(x)
             x2 = self.stage2(x1)
             x3 = self.stage3(x2)
+            if self.bottleneck_attn_x3 is not None:
+                x3 = x3.replace_feature(
+                    self.bottleneck_attn_x3(x3.features, x3.indices, x3.spatial_shape, batch_size)
+                )
             x4 = self.stage4(x3)
+            if self.bottleneck_attn_x4 is not None:
+                x4 = x4.replace_feature(
+                    self.bottleneck_attn_x4(x4.features, x4.indices, x4.spatial_shape, batch_size)
+                )
 
             y1 = self.up1[0](x4)
             y1 = self.up1[1](y1.replace_feature(torch.cat([y1.features, x3.features], dim=1)))
@@ -300,6 +425,7 @@ def build_voxel_backbone(
     planes: Sequence[int],
     num_layer: Sequence[int],
     backbone_type: str = "spconv",
+    bottleneck_attn: bool = False,
 ) -> nn.Module:
     """Strictly instantiate the configured voxel backbone (no silent fallback)."""
     if backbone_type == "spconv":
@@ -307,7 +433,7 @@ def build_voxel_backbone(
             raise ImportError(
                 "model.backbone='spconv' requires `spconv`, which is not importable in this environment."
             )
-        return MinkUNet(planes, num_layer)
+        return MinkUNet(planes, num_layer, bottleneck_attn=bottleneck_attn)
     if backbone_type == "ptv3":
         if not HAS_SPCONV:
             raise ImportError(

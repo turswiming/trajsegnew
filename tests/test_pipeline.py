@@ -596,3 +596,142 @@ def test_ptv3_backbone_cpu_and_gpu_isolation_and_grad() -> None:
         for name, p in model.named_parameters():
             if p.requires_grad and p.grad is not None:
                 assert torch.isfinite(p.grad).all(), f"Non-finite PTv3 GPU grad in {name}"
+
+
+def test_vfe_max_mean_two_layer_batch_and_single_point() -> None:
+    """Verify 2-layer Cartesian Max+Mean VFE handles empty, single-point, and batched scenes cleanly."""
+    from trajseg.modeling.backbones import SparseVoxelNet
+
+    vfe = SparseVoxelNet(
+        voxel_size=(0.2, 0.2, 0.2),
+        grid_size_xyz=(512, 512, 36),
+        point_cloud_range=(-51.2, -51.2, -3.0, 51.2, 51.2, 4.2),
+        feat_channels=32,
+        vfe_channels=(32, 32),
+        vfe_mode="max_mean",
+    )
+    vfe.train()
+    pc_single = torch.tensor([[1.05, -2.15, 0.35]], dtype=torch.float32, requires_grad=True)
+    pc_empty = torch.empty((0, 3), dtype=torch.float32)
+    pc_multi = torch.randn(120, 3).clamp(-20.0, 20.0)
+    pc_multi[:, 2] = pc_multi[:, 2].clamp(-2.0, 3.0)
+
+    # Single-point train-mode pass must not crash BatchNorm1d
+    info_single = vfe.voxelizer([pc_single])
+    vf_s, co_s, pf_s, p2v_s, vc_s = vfe.process_batch(info_single)
+    assert vf_s.shape == (1, 32)
+    assert co_s.shape == (1, 4)
+    assert pf_s[0].shape == (1, 32)
+    assert vc_s == [1]
+
+    # Mixed batch with empty + multi-point scene
+    info_batch = vfe.voxelizer([pc_empty, pc_multi, pc_single])
+    vf_b, _, _, _, vc_b = vfe.process_batch(info_batch)
+    assert vc_b[0] == 0 and vc_b[1] > 0 and vc_b[2] == 1
+    loss = vf_b.pow(2).mean()
+    loss.backward()
+    assert pc_single.grad is not None and torch.isfinite(pc_single.grad).all()
+    for name, p in vfe.named_parameters():
+        assert p.grad is not None and torch.isfinite(p.grad).all(), f"Bad VFE grad in {name}"
+
+    # Eval-mode batch isolation
+    vfe.eval()
+    vf_m_only, _, _, _, _ = vfe.process_batch(vfe.voxelizer([pc_multi]))
+    vf_m_batch, _, _, _, vc_eval = vfe.process_batch(vfe.voxelizer([pc_multi, pc_single]))
+    assert torch.allclose(vf_m_only, vf_m_batch[: vc_eval[0]], atol=1e-5)
+
+
+def test_sparse_global_attention_batch_isolation_and_layerscale_grads() -> None:
+    """Verify SparseGlobalAttentionBlock isolates scenes (even interleaved) and propagates step-0 grads."""
+    from trajseg.modeling.backbones import SparseGlobalAttentionBlock
+
+    torch.manual_seed(7)
+    blk = SparseGlobalAttentionBlock(channels=32, num_heads=8, num_pe_bands=6, layerscale_init=1e-3)
+    blk.eval()
+
+    feats_a = torch.randn(18, 32)
+    coors_a = torch.stack(
+        [
+            torch.zeros(18, dtype=torch.int32),
+            torch.randint(0, 64, (18,), dtype=torch.int32),
+            torch.randint(0, 64, (18,), dtype=torch.int32),
+            torch.randint(0, 5, (18,), dtype=torch.int32),
+        ],
+        dim=1,
+    )
+    feats_b = torch.randn(25, 32) * 5.0
+    coors_b = torch.stack(
+        [
+            torch.full((25,), 2, dtype=torch.int32),  # batch 1 is empty, batch 2 has 25 tokens
+            torch.randint(0, 64, (25,), dtype=torch.int32),
+            torch.randint(0, 64, (25,), dtype=torch.int32),
+            torch.randint(0, 5, (25,), dtype=torch.int32),
+        ],
+        dim=1,
+    )
+
+    out_a_alone = blk(feats_a, coors_a, spatial_shape=(64, 64, 5), batch_size=1)
+    # Interleave tokens from batch 0 and batch 2 in arbitrary permutation
+    perm = torch.randperm(18 + 25)
+    feats_interleaved = torch.cat([feats_a, feats_b], dim=0)[perm]
+    coors_interleaved = torch.cat([coors_a, coors_b], dim=0)[perm]
+    out_interleaved = blk(
+        feats_interleaved, coors_interleaved, spatial_shape=(64, 64, 5), batch_size=3
+    )
+    inv_perm = torch.argsort(perm)
+    out_a_from_batch = out_interleaved[inv_perm][:18]
+    assert torch.allclose(out_a_alone, out_a_from_batch, atol=1e-5)
+
+    # Step-0 LayerScale must allow non-zero gradients into Q, K, V, and 3D positional MLP
+    blk.train()
+    f_in = feats_a.clone().requires_grad_(True)
+    loss = blk(f_in, coors_a, spatial_shape=(64, 64, 5), batch_size=1).pow(2).mean()
+    loss.backward()
+    for name, p in blk.named_parameters():
+        assert p.grad is not None and torch.isfinite(p.grad).all(), f"Missing/NaN grad in {name}"
+        assert p.grad.abs().sum().item() > 0.0, f"Zero step-0 grad in {name}"
+
+
+def test_minkunet_bottleneck_attn_with_max_mean_vfe_gpu() -> None:
+    """Verify EXP014 architecture (2-layer Max+Mean VFE + MinkUNet 1/8 & 1/16 global attn) on CUDA."""
+    from trajseg.modeling.backbones import HAS_SPCONV
+
+    if not (HAS_SPCONV and torch.cuda.is_available()):
+        pytest.skip("Requires CUDA + spconv")
+
+    device = torch.device("cuda")
+    torch.manual_seed(11)
+    model = DeltaFlowSeg(
+        backbone_type="spconv",
+        head_type="mask3d",
+        query_init="learned",
+        masked_attention=False,
+        mask_head_type="cosine_bias",
+        vfe_mode="max_mean",
+        vfe_layers=2,
+        bottleneck_attn=True,
+        planes=(32, 32, 64, 128, 256, 256, 128, 96, 64, 64),
+        n_slot=16,
+        n_transformer_layer=3,
+        transformer_embed_dim=128,
+        transformer_n_head=4,
+    ).to(device)
+
+    pc_a = (torch.randn(700, 3, device=device) * 8.0).clamp(-40.0, 40.0)
+    pc_a[:, 2] = pc_a[:, 2].clamp(-2.0, 3.0)
+    pc_b = (torch.randn(1000, 3, device=device) * 10.0).clamp(-40.0, 40.0)
+    pc_b[:, 2] = pc_b[:, 2].clamp(-2.0, 3.0)
+
+    model.eval()
+    out_a = model(PointBatch(points=[pc_a]))
+    out_ab = model(PointBatch(points=[pc_a, pc_b]))
+    assert torch.allclose(out_a.mask_logits[0], out_ab.mask_logits[0], atol=5e-3)
+
+    model.train()
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        out_tr = model(PointBatch(points=[pc_a, pc_b]))
+    loss = sum(m.pow(2).mean() for m in out_tr.voxel_pred_masks)
+    loss.backward()
+    for name, p in model.named_parameters():
+        if p.requires_grad and p.grad is not None:
+            assert torch.isfinite(p.grad).all(), f"Non-finite EXP014 GPU grad in {name}"

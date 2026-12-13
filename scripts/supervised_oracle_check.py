@@ -216,6 +216,7 @@ def main() -> None:
     n_params = sum(p.numel() for p in model.parameters()) / 1e6
     print(
         f"[Oracle CE] Model: head={cfg.model.head_type} backbone={cfg.model.backbone} "
+        f"vfe={cfg.model.vfe_mode}x{cfg.model.vfe_layers} bn_attn={cfg.model.bottleneck_attn} "
         f"query_init={cfg.model.query_init} masked_attn={cfg.model.masked_attention} "
         f"mask_head={cfg.model.mask_head_type} layers={cfg.model.n_transformer_layer} "
         f"planes={cfg.model.planes} mask_dim={cfg.model.mask_embed_dim} params={n_params:.2f}M "
