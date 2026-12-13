@@ -174,6 +174,8 @@ def main() -> None:
     parser.add_argument("--dice_weight", type=float, default=0.0, help="Optional Soft-Dice weight added to CE")
     parser.add_argument("--point_ce_weight", type=float, default=0.0, help="Optional global point-wise CE weight")
     parser.add_argument("--augment3d", action="store_true", help="Enable 3D rigid flip/Z-rot/scale/trans augmentation on train split")
+    parser.add_argument("--aug_rot_deg", type=float, default=30.0, help="Max Z-axis rotation angle in degrees when --augment3d is set")
+    parser.add_argument("--aug_flip_x", action="store_true", help="Also flip ego forward/backward X axis (off by default for outdoor driving)")
     parser.add_argument("--point_smooth_weight", type=float, default=0.0, help="Optional voxel PointSmoothLoss weight")
     parser.add_argument("--point_smooth_warmup_epochs", type=float, default=1.0, help="Linear warmup epochs for PointSmoothLoss")
     parser.add_argument("--point_smooth_max_voxels", type=int, default=12288, help="Max voxels per sample for KNN smoothness")
@@ -203,9 +205,19 @@ def main() -> None:
         ground_sensor_height=cfg.data.ground_sensor_height,
     )
     train_ds_raw, val_ds, n_tr_sc, n_va_sc = split_dataset_by_scene(full_ds, train_ratio=0.8)
-    train_ds = RigidAugment3DDataset(train_ds_raw) if args.augment3d else train_ds_raw
+    train_ds = (
+        RigidAugment3DDataset(
+            train_ds_raw,
+            flip_xy=args.aug_flip_x,
+            flip_y=True,
+            rot_z_rad=math.radians(args.aug_rot_deg),
+        )
+        if args.augment3d
+        else train_ds_raw
+    )
     print(
-        f"[Oracle CE] Split {len(full_ds)} frames: train={len(train_ds)} ({n_tr_sc} scenes, aug3d={args.augment3d}), "
+        f"[Oracle CE] Split {len(full_ds)} frames: train={len(train_ds)} "
+        f"({n_tr_sc} scenes, aug3d={args.augment3d}, rot_deg={args.aug_rot_deg if args.augment3d else 0.0}), "
         f"val={len(val_ds)} ({n_va_sc} held-out scenes)",
         flush=True,
     )

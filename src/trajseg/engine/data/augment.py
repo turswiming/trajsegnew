@@ -21,14 +21,16 @@ class RigidAugment3DDataset(Dataset):
         self,
         base_dataset: Dataset,
         *,
-        flip_xy: bool = True,
-        rot_z_rad: float = math.pi,
+        flip_xy: bool = False,
+        flip_y: bool = True,
+        rot_z_rad: float = math.pi / 6.0,
         scale_jitter: float = 0.05,
         trans_xy: float = 0.5,
         trans_z: float = 0.1,
     ) -> None:
         self.base_dataset = base_dataset
-        self.flip_xy = bool(flip_xy)
+        self.flip_x = bool(flip_xy)
+        self.flip_y = bool(flip_xy or flip_y)
         self.rot_z_rad = float(rot_z_rad)
         self.scale_jitter = float(scale_jitter)
         self.trans_xy = float(trans_xy)
@@ -50,19 +52,18 @@ class RigidAugment3DDataset(Dataset):
         if pc.shape[0] == 0:
             return sample
 
-        if self.flip_xy:
-            if bool(torch.rand(()) < 0.5):
-                pc[:, 0] = -pc[:, 0]
-                if flow is not None:
-                    flow[:, 0] = -flow[:, 0]
-                if mflows is not None:
-                    mflows[:, :, 0] = -mflows[:, :, 0]
-            if bool(torch.rand(()) < 0.5):
-                pc[:, 1] = -pc[:, 1]
-                if flow is not None:
-                    flow[:, 1] = -flow[:, 1]
-                if mflows is not None:
-                    mflows[:, :, 1] = -mflows[:, :, 1]
+        if self.flip_x and bool(torch.rand(()) < 0.5):
+            pc[:, 0] = -pc[:, 0]
+            if flow is not None:
+                flow[:, 0] = -flow[:, 0]
+            if mflows is not None:
+                mflows[:, :, 0] = -mflows[:, :, 0]
+        if self.flip_y and bool(torch.rand(()) < 0.5):
+            pc[:, 1] = -pc[:, 1]
+            if flow is not None:
+                flow[:, 1] = -flow[:, 1]
+            if mflows is not None:
+                mflows[:, :, 1] = -mflows[:, :, 1]
 
         if self.rot_z_rad > 0.0:
             theta = float((torch.rand(()) * 2.0 - 1.0).item()) * self.rot_z_rad
