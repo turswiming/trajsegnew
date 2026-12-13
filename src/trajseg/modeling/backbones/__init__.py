@@ -1,7 +1,7 @@
 """Voxel encoders and 3D sparse backbones."""
 
 from .minkunet import HAS_SPCONV, FallbackVoxelBackbone, MinkUNet, build_voxel_backbone
-from .ptv3 import PointTransformerV3, morton_encode_3d
+from .ptv3 import PointTransformerV3, hilbert_encode_3d, morton_encode_3d
 from .voxel_encoder import DynamicPillarFeatureNet, DynamicVoxelizer, SparseVoxelNet
 
 __all__ = [
@@ -13,5 +13,6 @@ __all__ = [
     "PointTransformerV3",
     "SparseVoxelNet",
     "build_voxel_backbone",
+    "hilbert_encode_3d",
     "morton_encode_3d",
 ]

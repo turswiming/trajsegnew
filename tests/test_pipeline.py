@@ -471,10 +471,36 @@ def test_mask3d_spconv_multiscale_gpu_forward_backward() -> None:
 
 
 def test_ptv3_backbone_cpu_and_gpu_isolation_and_grad() -> None:
-    """Verify PTv3 Morton serialization, exact per-scene patch isolation, single-point box, and grads."""
-    from trajseg.modeling.backbones import HAS_SPCONV, PointTransformerV3, morton_encode_3d
+    """Verify PTv3 3D Hilbert + Morton serialization, exact per-scene patch isolation, single-point box, and grads."""
+    from trajseg.modeling.backbones import (
+        HAS_SPCONV,
+        PointTransformerV3,
+        hilbert_encode_3d,
+        morton_encode_3d,
+    )
 
-    # 1. Morton code uniqueness and batch isolation
+    # 1. Exact mathematical proof of 3D Hilbert curve on an 8x8x8 cube:
+    #    bijection onto 0..511 AND every consecutive pair has Manhattan distance == 1!
+    grid = torch.stack(
+        torch.meshgrid(
+            torch.arange(8, dtype=torch.int32),
+            torch.arange(8, dtype=torch.int32),
+            torch.arange(8, dtype=torch.int32),
+            indexing="ij",
+        ),
+        dim=-1,
+    ).reshape(-1, 3)
+    b0 = torch.zeros((grid.shape[0], 1), dtype=torch.int32)
+    cube_bxyz = torch.cat([b0, grid], dim=1)
+    for trans in (False, True):
+        h_codes = hilbert_encode_3d(cube_bxyz, transpose_xy=trans, num_bits=3)
+        assert torch.unique(h_codes).numel() == 512
+        order = torch.argsort(h_codes)
+        ordered_xyz = grid[order]
+        l1_steps = (ordered_xyz[1:] - ordered_xyz[:-1]).abs().sum(dim=-1)
+        assert (l1_steps == 1).all(), f"Hilbert curve continuity violated (trans={trans})"
+
+    # 2. All 4 space-filling orders: uniqueness and strict batch isolation
     coors = torch.tensor(
         [[0, 1, 2, 3], [0, 2, 1, 3], [0, 511, 511, 35], [1, 1, 2, 3]], dtype=torch.int32
     )

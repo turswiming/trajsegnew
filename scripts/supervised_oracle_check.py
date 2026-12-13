@@ -158,6 +158,7 @@ def main() -> None:
     parser.add_argument("--epochs", type=int, default=10)
     parser.add_argument("--batch_size", type=int, default=12)
     parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--backbone_lr", type=float, default=None, help="Optional separate LR for pc2voxel+backbone")
     parser.add_argument("--num_workers", type=int, default=6)
     parser.add_argument("--aux_weight", type=float, default=0.5, help="Mean weight for Mask3D intermediate aux layers")
     parser.add_argument("--dice_weight", type=float, default=0.0, help="Optional Soft-Dice weight added to CE")
@@ -214,14 +215,22 @@ def main() -> None:
     model = build_model(cfg).to(device)
     n_params = sum(p.numel() for p in model.parameters()) / 1e6
     print(
-        f"[Oracle CE] Model: head={cfg.model.head_type} query_init={cfg.model.query_init} "
-        f"masked_attn={cfg.model.masked_attention} mask_head={cfg.model.mask_head_type} "
-        f"layers={cfg.model.n_transformer_layer} planes={cfg.model.planes} "
-        f"mask_dim={cfg.model.mask_embed_dim} params={n_params:.2f}M "
-        f"aux_w={args.aux_weight} dice_w={args.dice_weight}",
+        f"[Oracle CE] Model: head={cfg.model.head_type} backbone={cfg.model.backbone} "
+        f"query_init={cfg.model.query_init} masked_attn={cfg.model.masked_attention} "
+        f"mask_head={cfg.model.mask_head_type} layers={cfg.model.n_transformer_layer} "
+        f"planes={cfg.model.planes} mask_dim={cfg.model.mask_embed_dim} params={n_params:.2f}M "
+        f"lr={args.lr} backbone_lr={args.backbone_lr or args.lr} aux_w={args.aux_weight} dice_w={args.dice_weight}",
         flush=True,
     )
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=cfg.training.weight_decay)
+    if args.backbone_lr is not None:
+        bb_params = [p for n, p in model.named_parameters() if p.requires_grad and (n.startswith("backbone.") or n.startswith("pc2voxel."))]
+        head_params = [p for n, p in model.named_parameters() if p.requires_grad and not (n.startswith("backbone.") or n.startswith("pc2voxel."))]
+        optimizer = torch.optim.AdamW(
+            [{"params": bb_params, "lr": args.backbone_lr}, {"params": head_params, "lr": args.lr}],
+            weight_decay=cfg.training.weight_decay,
+        )
+    else:
+        optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=cfg.training.weight_decay)
     total_steps = args.epochs * len(train_loader)
     warmup_steps = max(1, int(0.05 * total_steps))
 
