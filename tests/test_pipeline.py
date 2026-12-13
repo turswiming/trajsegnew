@@ -788,3 +788,64 @@ def test_rigid_augment_3d_physical_consistency_and_no_in_place_mutation() -> Non
         assert 0.94 <= float(scale_est) <= 1.06
         assert torch.allclose(d_aug_t1 / d_orig_t1, scale_est, atol=1e-5)
         assert torch.allclose(s["multi_flows"][0], s["flow"] * 2.0, atol=1e-5)
+
+
+def test_checkpoint_roundtrip_and_datamodule_augment_toggle(tmp_path: Path) -> None:
+    """Ensure SegmentationTask.load_from_checkpoint matches build_model and DataModule toggles augment."""
+    from trajseg.engine import RigidAugment3DDataset, SegmentationTask, build_model
+
+    cfg = load_config(
+        overrides=[
+            "device=cpu",
+            "model.backbone=fallback",
+            "model.head_type=mask3d",
+            "model.query_init=learned",
+            "model.masked_attention=false",
+            "model.mask_head_type=cosine_bias",
+            "model.vfe_mode=max_mean",
+            "model.vfe_layers=2",
+            "model.bottleneck_attn=true",
+            "model.transformer_embed_dim=32",
+            "model.n_transformer_layer=2",
+            "model.transformer_n_head=4",
+            "model.mask_embed_dim=16",
+            "data.num_segments=8",
+            "data.augment.enabled=true",
+            "training.batch_size=2",
+            "training.val_batch_size=2",
+            "training.precision=32-true",
+            "training.num_epochs=1",
+            "training.num_workers=0",
+            "loss.flow_smooth.downsample_ratio=2",
+        ]
+    )
+    direct_model = build_model(cfg)
+    default_model = SegmentationTask._default_model(cfg)
+    assert {k: tuple(v.shape) for k, v in direct_model.state_dict().items()} == {
+        k: tuple(v.shape) for k, v in default_model.state_dict().items()
+    }
+
+    dm = build_datamodule(cfg, use_synthetic=True)
+    dm.setup("fit")
+    assert isinstance(dm.train_dataset, RigidAugment3DDataset)
+    assert not isinstance(dm.val_dataset, RigidAugment3DDataset)
+
+    task = build_task(cfg)
+    ckpt_path = tmp_path / "roundtrip.ckpt"
+    trainer = L.Trainer(
+        max_epochs=1,
+        limit_train_batches=1,
+        limit_val_batches=1,
+        accelerator="cpu",
+        devices=1,
+        precision="32-true",
+        logger=False,
+        enable_checkpointing=False,
+        enable_progress_bar=False,
+    )
+    trainer.fit(task, datamodule=dm)
+    trainer.save_checkpoint(str(ckpt_path))
+
+    loaded_task = SegmentationTask.load_from_checkpoint(str(ckpt_path), config=cfg)
+    for k, v in task.model.state_dict().items():
+        assert torch.allclose(v, loaded_task.model.state_dict()[k], atol=1e-6), f"Mismatch in {k}"

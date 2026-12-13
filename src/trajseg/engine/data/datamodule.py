@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import lightning as L
@@ -9,6 +10,7 @@ import torch
 from torch.utils.data import DataLoader
 
 from trajseg.core import ExperimentConfig, PointBatch
+from trajseg.engine.data.augment import RigidAugment3DDataset
 from trajseg.engine.data.av2 import SegTrainDataset, SegValDataset
 from trajseg.engine.data.synthetic import SyntheticRigidSceneDataset
 
@@ -58,11 +60,26 @@ class SegmentationDataModule(L.LightningDataModule):
         self.train_dataset: Any = None
         self.val_dataset: Any = None
 
+    def _maybe_wrap_augment(self, dataset: Any) -> Any:
+        aug = self.config.data.augment
+        if not aug.enabled:
+            return dataset
+        return RigidAugment3DDataset(
+            dataset,
+            flip_xy=aug.flip_xy,
+            flip_y=aug.flip_y,
+            rot_z_rad=math.radians(aug.rot_z_deg),
+            scale_jitter=aug.scale_jitter,
+            trans_xy=aug.trans_xy,
+            trans_z=aug.trans_z,
+        )
+
     def setup(self, stage: str | None = None) -> None:
         data_cfg = self.config.data
 
         if self.use_synthetic:
-            self.train_dataset = SyntheticRigidSceneDataset(num_samples=16, seed=self.config.seed)
+            base_train: Any = SyntheticRigidSceneDataset(num_samples=16, seed=self.config.seed)
+            self.train_dataset = self._maybe_wrap_augment(base_train)
             self.val_dataset = SyntheticRigidSceneDataset(
                 num_samples=4, seed=self.config.seed + 100
             )
@@ -74,7 +91,7 @@ class SegmentationDataModule(L.LightningDataModule):
                 if self.config.loss.trajectory_weight > 0.0
                 else []
             )
-            self.train_dataset = SegTrainDataset(
+            base_train = SegTrainDataset(
                 data_dir=data_cfg.train_dir,
                 point_cloud_range=data_cfg.point_cloud_range,
                 max_samples=data_cfg.max_train_samples,
@@ -83,10 +100,11 @@ class SegmentationDataModule(L.LightningDataModule):
                 remove_ground=data_cfg.remove_ground,
                 ground_sensor_height=data_cfg.ground_sensor_height,
             )
-            if len(self.train_dataset) == 0:
+            if len(base_train) == 0:
                 raise FileNotFoundError(
                     f"No training samples found in data.train_dir='{data_cfg.train_dir}'."
                 )
+            self.train_dataset = self._maybe_wrap_augment(base_train)
 
         self.val_dataset = SegValDataset(
             data_dir=data_cfg.val_dir,

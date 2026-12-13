@@ -53,6 +53,13 @@ class SegmentationTask(L.LightningModule):
             mask_embed_dim=m.mask_embed_dim,
             backbone_type=m.backbone,
             query_level=m.query_level,
+            head_type=m.head_type,
+            query_init=m.query_init,
+            masked_attention=m.masked_attention,
+            mask_head_type=m.mask_head_type,
+            vfe_mode=m.vfe_mode,
+            vfe_layers=m.vfe_layers,
+            bottleneck_attn=m.bottleneck_attn,
         )
 
     def on_fit_start(self) -> None:

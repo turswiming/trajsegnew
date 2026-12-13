@@ -123,7 +123,12 @@ class SegTrainDataset(Dataset):
             multi_flows = multi_flows[:, bbox_mask]
 
         if self._ground_filter is not None:
-            ng_mask = self._ground_filter.non_ground_mask(points)
+            cached = self._packed_ng_cache.get(idx)
+            if cached is not None and cached[1] == points.shape[0]:
+                ng_mask = np.unpackbits(cached[0], count=cached[1]).astype(bool)
+            else:
+                ng_mask = self._ground_filter.non_ground_mask(points)
+                self._packed_ng_cache[idx] = (np.packbits(ng_mask), int(points.shape[0]))
             points = points[ng_mask]
             flow = flow[ng_mask]
             if multi_flows is not None:

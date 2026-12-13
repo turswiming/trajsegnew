@@ -15,6 +15,14 @@ data:
   h5_cache_size: 128
   remove_ground: true          # Unsupervised Patchwork++ ground removal (train & val consistent)
   ground_sensor_height: 1.85   # AV2 LiDAR roof sensor height above ground (meters)
+  augment:
+    enabled: false             # Keep false for controlled SSL baseline; enable for ego-corridor 3D aug
+    flip_xy: false             # Preserve forward/rear ego-LiDAR occlusion asymmetry
+    flip_y: true               # Left-right mirror symmetry across driving corridor
+    rot_z_deg: 22.5            # Mild yaw jitter within lane geometry (degrees)
+    scale_jitter: 0.05         # +/-5% isotropic Sim(3) scale jitter (scales pc & flow identically)
+    trans_xy: 0.4              # Sub-meter XY jitter breaking fixed 0.2m voxel-grid phase locking
+    trans_z: 0.1               # Mild Z sensor-mount jitter (meters)
 
 model:
   type: "deltaflow_seg"
@@ -74,7 +82,7 @@ loss:
   point_smooth:
     warmup_start_step: 200     # ~Epoch 0.22 at logical batch size 24
     warmup_end_step: 900       # ~Epoch 1.00 at logical batch size 24
-    knn_backend: "keops"  # "keops" (O(N) VRAM exact GPU KNN), "chunked", or "pytorch3d"
+    knn_backend: "chunked"  # "chunked" (exact GPU/CPU KNN, zero NVRTC dependency), "keops", or "pytorch3d"
     max_points: null      # null = keep all voxels/points (no subsampling)
     w_knn: 3.0
     w_ball_q: 1.0

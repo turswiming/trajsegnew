@@ -19,6 +19,27 @@ DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[3] / "configs" / "default
 
 
 @dataclass
+class AugmentConfig:
+    enabled: bool = MISSING
+    flip_xy: bool = MISSING
+    flip_y: bool = MISSING
+    rot_z_deg: float = MISSING
+    scale_jitter: float = MISSING
+    trans_xy: float = MISSING
+    trans_z: float = MISSING
+
+    def validate(self) -> None:
+        if self.rot_z_deg < 0.0 or self.rot_z_deg > 180.0:
+            raise ValueError(f"data.augment.rot_z_deg must be in [0, 180], got {self.rot_z_deg}")
+        if self.scale_jitter < 0.0 or self.scale_jitter >= 0.5:
+            raise ValueError(
+                f"data.augment.scale_jitter must be in [0, 0.5), got {self.scale_jitter}"
+            )
+        if self.trans_xy < 0.0 or self.trans_z < 0.0:
+            raise ValueError("data.augment.trans_xy and trans_z must be >= 0.")
+
+
+@dataclass
 class DataConfig:
     train_dir: str = MISSING
     val_dir: str = MISSING
@@ -29,6 +50,7 @@ class DataConfig:
     h5_cache_size: int = MISSING
     remove_ground: bool = MISSING
     ground_sensor_height: float = MISSING
+    augment: AugmentConfig = field(default_factory=AugmentConfig)
 
     def validate(self) -> None:
         if len(self.point_cloud_range) != 6:
@@ -46,6 +68,7 @@ class DataConfig:
             raise ValueError(
                 f"data.ground_sensor_height must be > 0, got {self.ground_sensor_height}"
             )
+        self.augment.validate()
 
 
 @dataclass

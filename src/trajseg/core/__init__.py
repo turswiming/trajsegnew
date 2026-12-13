@@ -2,6 +2,7 @@
 
 from .schema import (
     DEFAULT_CONFIG_PATH,
+    AugmentConfig,
     DataConfig,
     EvalConfig,
     ExperimentConfig,
@@ -22,6 +23,7 @@ from .schema import (
 from .types import LossOutput, PointBatch, SegPrediction
 
 __all__ = [
+    "AugmentConfig",
     "DEFAULT_CONFIG_PATH",
     "DataConfig",
     "EvalConfig",
