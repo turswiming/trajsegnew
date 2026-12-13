@@ -156,7 +156,8 @@ class DeltaFlowSeg(nn.Module):
         self.mask_feat_proj: nn.Module | None = (
             nn.Sequential(
                 nn.Linear(mask_feat_dim, self.mask_embed_dim),
-                nn.ReLU(inplace=True),
+                nn.LayerNorm(self.mask_embed_dim),
+                nn.GELU(),
                 nn.Linear(self.mask_embed_dim, self.mask_embed_dim),
             )
             if mask_embed_dim is not None

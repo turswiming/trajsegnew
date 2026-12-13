@@ -735,3 +735,56 @@ def test_minkunet_bottleneck_attn_with_max_mean_vfe_gpu() -> None:
     for name, p in model.named_parameters():
         if p.requires_grad and p.grad is not None:
             assert torch.isfinite(p.grad).all(), f"Non-finite EXP014 GPU grad in {name}"
+
+
+def test_rigid_augment_3d_physical_consistency_and_no_in_place_mutation() -> None:
+    """Verify RigidAugment3DDataset preserves SE(3)/Sim(3) p_{t+1} = p_t + flow invariance and cache safety."""
+    from torch.utils.data import Dataset
+
+    from trajseg.engine import RigidAugment3DDataset
+
+    class _DummyDS(Dataset):
+        def __init__(self) -> None:
+            self.pc = torch.tensor([[10.0, -5.0, 1.2], [-3.0, 8.0, -0.4]], dtype=torch.float32)
+            self.flow = torch.tensor([[1.0, 0.5, 0.0], [-0.2, 0.3, 0.05]], dtype=torch.float32)
+            self.mflows = torch.stack([self.flow * 2.0, self.flow * 4.0], dim=0)
+            self.labels = torch.tensor([1, -1], dtype=torch.long)
+
+        def __len__(self) -> int:
+            return 1
+
+        def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
+            del idx
+            return {
+                "pc": self.pc,
+                "flow": self.flow,
+                "multi_flows": self.mflows,
+                "instance_label": self.labels,
+            }
+
+    base = _DummyDS()
+    orig_pc = base.pc.clone()
+    orig_flow = base.flow.clone()
+    aug = RigidAugment3DDataset(
+        base, flip_xy=True, rot_z_rad=3.14159, scale_jitter=0.05, trans_xy=0.5, trans_z=0.1
+    )
+
+    torch.manual_seed(123)
+    for _ in range(10):
+        s = aug[0]
+        # Underlying base tensors must never be mutated in-place
+        assert torch.equal(base.pc, orig_pc)
+        assert torch.equal(base.flow, orig_flow)
+        assert torch.equal(s["instance_label"], base.labels)
+
+        # Pairwise Euclidean distance scales identically for pc_t and pc_{t+1} = pc_t + flow
+        d_orig_t0 = torch.linalg.norm(orig_pc[0] - orig_pc[1])
+        d_orig_t1 = torch.linalg.norm((orig_pc[0] + orig_flow[0]) - (orig_pc[1] + orig_flow[1]))
+        d_aug_t0 = torch.linalg.norm(s["pc"][0] - s["pc"][1])
+        d_aug_t1 = torch.linalg.norm(
+            (s["pc"][0] + s["flow"][0]) - (s["pc"][1] + s["flow"][1])
+        )
+        scale_est = d_aug_t0 / d_orig_t0
+        assert 0.94 <= float(scale_est) <= 1.06
+        assert torch.allclose(d_aug_t1 / d_orig_t1, scale_est, atol=1e-5)
+        assert torch.allclose(s["multi_flows"][0], s["flow"] * 2.0, atol=1e-5)

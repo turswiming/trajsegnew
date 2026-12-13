@@ -11,6 +11,7 @@ import argparse
 import math
 import os
 import time
+from dataclasses import asdict
 from pathlib import Path
 
 import numpy as np
@@ -21,8 +22,8 @@ from torch.utils.data import DataLoader, Subset
 from torch.utils.tensorboard import SummaryWriter
 
 from trajseg.core import PointBatch, load_config
-from trajseg.engine import SegValDataset, build_model, collate_point_batch
-from trajseg.modeling import OGCEvalAccumulator
+from trajseg.engine import RigidAugment3DDataset, SegValDataset, build_model, collate_point_batch
+from trajseg.modeling import OGCEvalAccumulator, PointSmoothLoss
 
 
 def hungarian_balanced_ce_loss(
@@ -32,6 +33,7 @@ def hungarian_balanced_ce_loss(
     batch: PointBatch,
     min_points: int = 100,
     dice_weight: float = 0.0,
+    point_ce_weight: float = 0.0,
 ) -> tuple[torch.Tensor, float]:
     """Compute per-instance balanced Hungarian-matched Cross-Entropy (+ optional Soft-Dice) over valid eval points."""
     assert batch.instance_labels is not None
@@ -101,12 +103,20 @@ def hungarian_balanced_ce_loss(
             g_cnts = torch.bincount(gt_local[in_gt], minlength=g_cnt).float().clamp_min(1.0)
             sample_loss = (ce_sum_g / g_cnts).mean()
 
+            if point_ce_weight > 0.0:
+                # Standard point-wise CE over evaluated GT points keeps background (45k pts) from
+                # having 300x weaker unmatched-slot suppression than 150-pt foreground cars.
+                sample_loss = sample_loss + point_ce_weight * ce_per_pt[in_gt].mean()
+
             if dice_weight > 0.0:
-                # Vectorized per-instance Soft-Dice loss over matched slots (direct FP suppression!)
+                # Vectorized per-instance Soft-Dice loss strictly over evaluated (`in_gt`) points
+                # so matched slots are never penalized for covering `< min_points` ignored GT objects.
                 inter_grad = torch.zeros((g_cnt,), dtype=torch.float32, device=device)
-                matched_probs = probs_grad_v[col_for_g[gt_local[in_gt]], torch.nonzero(in_gt, as_tuple=False).squeeze(-1)]
+                matched_probs = probs_grad_v[
+                    col_for_g[gt_local[in_gt]], torch.nonzero(in_gt, as_tuple=False).squeeze(-1)
+                ]
                 inter_grad.index_add_(0, gt_local[in_gt], matched_probs)
-                pred_mass_g = probs_grad_v[col_for_g].sum(dim=1)
+                pred_mass_g = probs_grad_v[col_for_g][:, in_gt].sum(dim=1)
                 dice_g = (2.0 * inter_grad + 1.0) / (pred_mass_g + g_cnts + 1.0)
                 sample_loss = sample_loss + dice_weight * (1.0 - dice_g).mean()
 
@@ -162,6 +172,12 @@ def main() -> None:
     parser.add_argument("--num_workers", type=int, default=6)
     parser.add_argument("--aux_weight", type=float, default=0.5, help="Mean weight for Mask3D intermediate aux layers")
     parser.add_argument("--dice_weight", type=float, default=0.0, help="Optional Soft-Dice weight added to CE")
+    parser.add_argument("--point_ce_weight", type=float, default=0.0, help="Optional global point-wise CE weight")
+    parser.add_argument("--augment3d", action="store_true", help="Enable 3D rigid flip/Z-rot/scale/trans augmentation on train split")
+    parser.add_argument("--point_smooth_weight", type=float, default=0.0, help="Optional voxel PointSmoothLoss weight")
+    parser.add_argument("--point_smooth_warmup_epochs", type=float, default=1.0, help="Linear warmup epochs for PointSmoothLoss")
+    parser.add_argument("--point_smooth_max_voxels", type=int, default=12288, help="Max voxels per sample for KNN smoothness")
+    parser.add_argument("--knn_backend", type=str, default="chunked", help="KNN backend for PointSmoothLoss ('chunked' or 'keops')")
     parser.add_argument("--override", action="append", default=[], help="OmegaConf dotlist override(s)")
     args = parser.parse_args()
 
@@ -186,9 +202,10 @@ def main() -> None:
         remove_ground=cfg.data.remove_ground,
         ground_sensor_height=cfg.data.ground_sensor_height,
     )
-    train_ds, val_ds, n_tr_sc, n_va_sc = split_dataset_by_scene(full_ds, train_ratio=0.8)
+    train_ds_raw, val_ds, n_tr_sc, n_va_sc = split_dataset_by_scene(full_ds, train_ratio=0.8)
+    train_ds = RigidAugment3DDataset(train_ds_raw) if args.augment3d else train_ds_raw
     print(
-        f"[Oracle CE] Split {len(full_ds)} frames: train={len(train_ds)} ({n_tr_sc} scenes), "
+        f"[Oracle CE] Split {len(full_ds)} frames: train={len(train_ds)} ({n_tr_sc} scenes, aug3d={args.augment3d}), "
         f"val={len(val_ds)} ({n_va_sc} held-out scenes)",
         flush=True,
     )
@@ -219,10 +236,25 @@ def main() -> None:
         f"vfe={cfg.model.vfe_mode}x{cfg.model.vfe_layers} bn_attn={cfg.model.bottleneck_attn} "
         f"query_init={cfg.model.query_init} masked_attn={cfg.model.masked_attention} "
         f"mask_head={cfg.model.mask_head_type} layers={cfg.model.n_transformer_layer} "
-        f"planes={cfg.model.planes} mask_dim={cfg.model.mask_embed_dim} params={n_params:.2f}M "
-        f"lr={args.lr} backbone_lr={args.backbone_lr or args.lr} aux_w={args.aux_weight} dice_w={args.dice_weight}",
+        f"planes={cfg.model.planes} num_layer={cfg.model.num_layer} mask_dim={cfg.model.mask_embed_dim} params={n_params:.2f}M "
+        f"lr={args.lr} backbone_lr={args.backbone_lr or args.lr} aux_w={args.aux_weight} "
+        f"dice_w={args.dice_weight} pt_ce_w={args.point_ce_weight} ps_w={args.point_smooth_weight}",
         flush=True,
     )
+    ps_cfg = cfg.loss.point_smooth
+    point_smooth_fn: PointSmoothLoss | None = (
+        PointSmoothLoss(
+            w_knn=ps_cfg.w_knn,
+            w_ball_q=ps_cfg.w_ball_q,
+            knn_backend=args.knn_backend,
+            max_points=args.point_smooth_max_voxels if args.point_smooth_max_voxels > 0 else None,
+            knn_loss_params=asdict(ps_cfg.knn_loss_params),
+            ball_q_loss_params=asdict(ps_cfg.ball_q_loss_params),
+        ).to(device)
+        if args.point_smooth_weight > 0.0
+        else None
+    )
+    ps_warmup_steps = max(1, int(args.point_smooth_warmup_epochs * len(train_loader)))
     if args.backbone_lr is not None:
         bb_params = [p for n, p in model.named_parameters() if p.requires_grad and (n.startswith("backbone.") or n.startswith("pc2voxel."))]
         head_params = [p for n, p in model.named_parameters() if p.requires_grad and not (n.startswith("backbone.") or n.startswith("pc2voxel."))]
@@ -269,6 +301,7 @@ def main() -> None:
                     batch,
                     min_points=ev_cfg.min_instance_points,
                     dice_weight=args.dice_weight,
+                    point_ce_weight=args.point_ce_weight,
                 )
                 if args.aux_weight > 0.0 and pred.aux_voxel_logits:
                     # Supervise the end of cycle 1 (mid-layer) + pre-final layer to keep deep supervision
@@ -288,9 +321,20 @@ def main() -> None:
                             batch,
                             min_points=ev_cfg.min_instance_points,
                             dice_weight=args.dice_weight,
+                            point_ce_weight=args.point_ce_weight,
                         )
                         aux_losses.append(al)
                     loss = loss + args.aux_weight * torch.stack(aux_losses).mean()
+                ps_val = 0.0
+                if point_smooth_fn is not None:
+                    ps_ramp = (
+                        min(1.0, float(global_step + 1) / float(ps_warmup_steps))
+                        if args.point_smooth_warmup_epochs > 0.0
+                        else 1.0
+                    )
+                    ps_loss = point_smooth_fn(pred.voxel_points, pred.voxel_pred_masks)
+                    ps_val = float(ps_loss.detach().item())
+                    loss = loss + (args.point_smooth_weight * ps_ramp) * ps_loss
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.training.gradient_clip_val)
             optimizer.step()
@@ -302,6 +346,8 @@ def main() -> None:
                 writer.add_scalar("train/ce_loss_step", lv, global_step)
                 writer.add_scalar("train/matched_gt_count", mean_g, global_step)
                 writer.add_scalar("lr-AdamW", optimizer.param_groups[0]["lr"], global_step)
+                if point_smooth_fn is not None:
+                    writer.add_scalar("train/point_smooth_step", ps_val, global_step)
             global_step += 1
 
         # Full held-out validation on all 30 unseen scenes
@@ -350,9 +396,10 @@ def main() -> None:
             f"[Epoch {epoch + 1:02d}/{args.epochs} | step={global_step:4d} | {dt:.0f}s] "
             f"tr_ce={np.mean(ep_losses):.4f} val_ce={val_ce:.4f} | "
             f"miou={metrics.get('miou', 0.0):.4f} mov={metrics.get('miou_moving', 0.0):.4f} "
-            f"sta={metrics.get('miou_static', 0.0):.4f} pq={metrics.get('pq', 0.0):.4f} "
-            f"f1={metrics.get('f1', 0.0):.4f} prec={metrics.get('precision', 0.0):.4f} "
-            f"rec={metrics.get('recall', 0.0):.4f} act={act_cnt:.1f}",
+            f"sta={metrics.get('miou_static', 0.0):.4f} ap={metrics.get('ap', 0.0):.4f} "
+            f"pq={metrics.get('pq', 0.0):.4f} f1={metrics.get('f1', 0.0):.4f} "
+            f"prec={metrics.get('precision', 0.0):.4f} rec={metrics.get('recall', 0.0):.4f} "
+            f"ri={metrics.get('ri', 0.0):.4f} act={act_cnt:.1f}",
             flush=True,
         )
         if metrics.get("miou", -1.0) > best_miou:

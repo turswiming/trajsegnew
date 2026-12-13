@@ -43,7 +43,7 @@ class SparseGlobalAttentionBlock(nn.Module):
         num_heads: int = 8,
         num_pe_bands: int = 6,
         mlp_ratio: float = 2.0,
-        layerscale_init: float = 1e-3,
+        layerscale_init: float = 0.1,
     ) -> None:
         super().__init__()
         self.channels = int(channels)
@@ -81,6 +81,9 @@ class SparseGlobalAttentionBlock(nn.Module):
         self.gamma_ffn = nn.Parameter(
             torch.full((self.channels,), float(layerscale_init), dtype=torch.float32)
         )
+        # Normalize output scale so skip concatenation (x3 || y1) is 1:1 balanced with post-BN
+        # features and downstream BatchNorm1d never induces runaway singular-value inflation.
+        self.out_norm = nn.LayerNorm(self.channels)
 
     def _encode_pos(self, coors_bxyz: Tensor, spatial_shape: Sequence[int], dtype: torch.dtype) -> Tensor:
         sp_dims = torch.tensor(
@@ -132,7 +135,7 @@ class SparseGlobalAttentionBlock(nn.Module):
         x = feats + (self.gamma_attn.to(dtype=attn_out.dtype) * attn_out).to(dtype=feats.dtype)
         ffn_out = self.ffn(self.norm2(x))
         x = x + (self.gamma_ffn.to(dtype=ffn_out.dtype) * ffn_out).to(dtype=feats.dtype)
-        return x
+        return self.out_norm(x).to(dtype=feats.dtype)
 
 
 class FallbackVoxelBackbone(nn.Module):

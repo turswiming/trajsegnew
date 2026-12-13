@@ -4,6 +4,7 @@ from .callbacks import MaskHealthCallback, PerfMonitorCallback
 from .data import (
     DEFAULT_POINT_CLOUD_RANGE,
     H5HandleCache,
+    RigidAugment3DDataset,
     SegmentationDataModule,
     SegTrainDataset,
     SegValDataset,
@@ -25,6 +26,7 @@ __all__ = [
     "H5HandleCache",
     "MaskHealthCallback",
     "PerfMonitorCallback",
+    "RigidAugment3DDataset",
     "SegTrainDataset",
     "SegValDataset",
     "SegmentationDataModule",
