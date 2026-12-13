@@ -34,6 +34,7 @@ def hungarian_balanced_ce_loss(
     min_points: int = 100,
     dice_weight: float = 0.0,
     point_ce_weight: float = 0.0,
+    unmatched_mass_weight: float = 0.0,
 ) -> tuple[torch.Tensor, float]:
     """Compute per-instance balanced Hungarian-matched Cross-Entropy (+ optional Soft-Dice) over valid eval points."""
     assert batch.instance_labels is not None
@@ -120,6 +121,16 @@ def hungarian_balanced_ce_loss(
                 dice_g = (2.0 * inter_grad + 1.0) / (pred_mass_g + g_cnts + 1.0)
                 sample_loss = sample_loss + dice_weight * (1.0 - dice_g).mean()
 
+            if unmatched_mass_weight > 0.0 and g_cnt < k_slots:
+                # Class-agnostic dual of Mask2Former's no-object (empty-slot) loss:
+                # penalize log(1 + M_u) false-positive point mass on unmatched queries so unused
+                # slots turn off their dynamic bias cleanly instead of claiming 1-50 stray speckles.
+                matched_mask = torch.zeros((k_slots,), dtype=torch.bool, device=device)
+                matched_mask[col_for_g] = True
+                unmatched_probs = probs_grad_v[~matched_mask][:, in_gt]  # [K - G, N_in_gt]
+                unmatched_mass = unmatched_probs.sum(dim=1)
+                sample_loss = sample_loss + unmatched_mass_weight * torch.log1p(unmatched_mass).mean()
+
             losses.append(sample_loss)
             matched_counts.append(g_cnt)
 
@@ -173,6 +184,8 @@ def main() -> None:
     parser.add_argument("--aux_weight", type=float, default=0.5, help="Mean weight for Mask3D intermediate aux layers")
     parser.add_argument("--dice_weight", type=float, default=0.0, help="Optional Soft-Dice weight added to CE")
     parser.add_argument("--point_ce_weight", type=float, default=0.0, help="Optional global point-wise CE weight")
+    parser.add_argument("--unmatched_mass_weight", type=float, default=0.0, help="Optional log(1+mass) empty-slot sparsity weight on unmatched slots")
+    parser.add_argument("--unmatched_warmup_epochs", type=float, default=1.5, help="Linear warmup epochs for unmatched_mass_weight")
     parser.add_argument("--augment3d", action="store_true", help="Enable 3D rigid flip/Z-rot/scale/trans augmentation on train split")
     parser.add_argument("--aug_rot_deg", type=float, default=30.0, help="Max Z-axis rotation angle in degrees when --augment3d is set")
     parser.add_argument("--aug_flip_x", action="store_true", help="Also flip ego forward/backward X axis (off by default for outdoor driving)")
@@ -250,7 +263,7 @@ def main() -> None:
         f"mask_head={cfg.model.mask_head_type} layers={cfg.model.n_transformer_layer} "
         f"planes={cfg.model.planes} num_layer={cfg.model.num_layer} mask_dim={cfg.model.mask_embed_dim} params={n_params:.2f}M "
         f"lr={args.lr} backbone_lr={args.backbone_lr or args.lr} aux_w={args.aux_weight} "
-        f"dice_w={args.dice_weight} pt_ce_w={args.point_ce_weight} ps_w={args.point_smooth_weight}",
+        f"dice_w={args.dice_weight} pt_ce_w={args.point_ce_weight} um_w={args.unmatched_mass_weight} ps_w={args.point_smooth_weight}",
         flush=True,
     )
     ps_cfg = cfg.loss.point_smooth
@@ -267,6 +280,7 @@ def main() -> None:
         else None
     )
     ps_warmup_steps = max(1, int(args.point_smooth_warmup_epochs * len(train_loader)))
+    um_warmup_steps = max(1, int(args.unmatched_warmup_epochs * len(train_loader)))
     if args.backbone_lr is not None:
         bb_params = [p for n, p in model.named_parameters() if p.requires_grad and (n.startswith("backbone.") or n.startswith("pc2voxel."))]
         head_params = [p for n, p in model.named_parameters() if p.requires_grad and not (n.startswith("backbone.") or n.startswith("pc2voxel."))]
@@ -304,6 +318,12 @@ def main() -> None:
         for batch in train_loader:
             batch = batch.to(device)
             optimizer.zero_grad(set_to_none=True)
+            um_ramp = (
+                min(1.0, float(global_step + 1) / float(um_warmup_steps))
+                if args.unmatched_warmup_epochs > 0.0
+                else 1.0
+            )
+            um_w_eff = args.unmatched_mass_weight * um_ramp
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                 pred = model(batch)
                 loss, mean_g = hungarian_balanced_ce_loss(
@@ -314,6 +334,7 @@ def main() -> None:
                     min_points=ev_cfg.min_instance_points,
                     dice_weight=args.dice_weight,
                     point_ce_weight=args.point_ce_weight,
+                    unmatched_mass_weight=um_w_eff,
                 )
                 if args.aux_weight > 0.0 and pred.aux_voxel_logits:
                     # Supervise the end of cycle 1 (mid-layer) + pre-final layer to keep deep supervision
@@ -334,6 +355,7 @@ def main() -> None:
                             min_points=ev_cfg.min_instance_points,
                             dice_weight=args.dice_weight,
                             point_ce_weight=args.point_ce_weight,
+                            unmatched_mass_weight=um_w_eff,
                         )
                         aux_losses.append(al)
                     loss = loss + args.aux_weight * torch.stack(aux_losses).mean()
