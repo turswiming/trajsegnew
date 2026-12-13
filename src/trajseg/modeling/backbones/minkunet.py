@@ -308,8 +308,16 @@ def build_voxel_backbone(
                 "model.backbone='spconv' requires `spconv`, which is not importable in this environment."
             )
         return MinkUNet(planes, num_layer)
+    if backbone_type == "ptv3":
+        if not HAS_SPCONV:
+            raise ImportError(
+                "model.backbone='ptv3' requires `spconv` for xCPE, which is not importable in this environment."
+            )
+        from .ptv3 import PointTransformerV3
+
+        return PointTransformerV3(cs=planes)
     if backbone_type == "fallback":
         return FallbackVoxelBackbone(planes[0], planes[-1])
     raise ValueError(
-        f"Unknown model.backbone '{backbone_type}'. Expected 'spconv' or 'fallback'."
+        f"Unknown model.backbone '{backbone_type}'. Expected 'spconv', 'ptv3', or 'fallback'."
     )

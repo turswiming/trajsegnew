@@ -468,3 +468,105 @@ def test_mask3d_spconv_multiscale_gpu_forward_backward() -> None:
     for name, p in model.named_parameters():
         if p.requires_grad and p.grad is not None:
             assert torch.isfinite(p.grad).all(), f"Non-finite GPU grad in {name}"
+
+
+def test_ptv3_backbone_cpu_and_gpu_isolation_and_grad() -> None:
+    """Verify PTv3 Morton serialization, exact per-scene patch isolation, single-point box, and grads."""
+    from trajseg.modeling.backbones import HAS_SPCONV, PointTransformerV3, morton_encode_3d
+
+    # 1. Morton code uniqueness and batch isolation
+    coors = torch.tensor(
+        [[0, 1, 2, 3], [0, 2, 1, 3], [0, 511, 511, 35], [1, 1, 2, 3]], dtype=torch.int32
+    )
+    for oid in range(4):
+        keys = morton_encode_3d(coors, oid)
+        assert torch.unique(keys).numel() == 4
+        assert keys[3] > keys[2]  # Batch 1 strictly sorts after Batch 0
+
+    # 2. Pure-PyTorch CPU forward/backward + exact batch isolation (patch_size=16 exercises full+tail!)
+    torch.manual_seed(13)
+    ptv3_cpu = PointTransformerV3(
+        cs=(16, 16, 32, 32, 64, 64, 32, 32, 16, 16),
+        enc_depths=(1, 1, 1, 1, 1),
+        dec_depths=(1, 1, 1, 1),
+        patch_size=16,
+        use_spconv=False,
+    ).eval()
+    c0 = torch.stack(
+        [
+            torch.zeros(45, dtype=torch.int32),
+            torch.randint(0, 64, (45,), dtype=torch.int32),
+            torch.randint(0, 64, (45,), dtype=torch.int32),
+            torch.randint(0, 16, (45,), dtype=torch.int32),
+        ],
+        dim=1,
+    )
+    # Deduplicate coordinates cleanly
+    c0 = torch.unique(c0, dim=0)
+    f0 = torch.randn(c0.shape[0], 16)
+    c1 = torch.stack(
+        [
+            torch.ones(70, dtype=torch.int32),
+            torch.randint(0, 64, (70,), dtype=torch.int32),
+            torch.randint(0, 64, (70,), dtype=torch.int32),
+            torch.randint(0, 16, (70,), dtype=torch.int32),
+        ],
+        dim=1,
+    )
+    c1 = torch.unique(c1, dim=0)
+    f1 = torch.randn(c1.shape[0], 16)
+
+    y_alone, pyr_alone = ptv3_cpu(f0, c0, (64, 64, 16), batch_size=1, return_multiscale=True)
+    y_batch, pyr_batch = ptv3_cpu(
+        torch.cat([f0, f1], dim=0),
+        torch.cat([c0, c1], dim=0),
+        (64, 64, 16),
+        batch_size=2,
+        return_multiscale=True,
+    )
+    assert len(pyr_alone) == 3 and len(pyr_batch) == 3
+    assert torch.allclose(y_alone, y_batch[: c0.shape[0]], atol=1e-4)
+
+    # Single-voxel edge case + backward finite grads
+    ptv3_cpu.train()
+    f_one = torch.randn(1, 16, requires_grad=True)
+    c_one = torch.tensor([[0, 5, 6, 2]], dtype=torch.int32)
+    y_one = ptv3_cpu(f_one, c_one, (64, 64, 16), batch_size=1)
+    assert y_one.shape == (1, 16) and torch.isfinite(y_one).all()
+    y_one.pow(2).mean().backward()
+    assert f_one.grad is not None and torch.isfinite(f_one.grad).all()
+
+    # 3. Full GPU PTv3 + spconv xCPE + Mask3DHead end-to-end when CUDA + spconv available
+    if HAS_SPCONV and torch.cuda.is_available():
+        device = torch.device("cuda")
+        model = DeltaFlowSeg(
+            n_slot=16,
+            planes=(16, 32, 64, 128, 256, 256, 128, 96, 64, 64),
+            num_layer=(2, 2, 2, 2, 2, 2, 2, 2, 2),
+            transformer_embed_dim=128,
+            n_transformer_layer=6,
+            transformer_n_head=4,
+            mask_embed_dim=64,
+            backbone_type="ptv3",
+            head_type="mask3d",
+            query_init="learned",
+            masked_attention=False,
+            mask_head_type="cosine_bias",
+        ).to(device)
+        model.eval()
+        pc_a = (torch.randn(600, 3, device=device) * 8.0).clamp(-40.0, 40.0)
+        pc_a[:, 2] = pc_a[:, 2].clamp(-2.0, 3.0)
+        pc_b = (torch.randn(900, 3, device=device) * 10.0).clamp(-40.0, 40.0)
+        pc_b[:, 2] = pc_b[:, 2].clamp(-2.0, 3.0)
+        out_a = model(PointBatch(points=[pc_a]))
+        out_ab = model(PointBatch(points=[pc_a, pc_b]))
+        assert torch.allclose(out_a.mask_logits[0], out_ab.mask_logits[0], atol=5e-3)
+
+        model.train()
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            out_tr = model(PointBatch(points=[pc_a, pc_b]))
+        loss = sum(m.pow(2).mean() for m in out_tr.voxel_pred_masks)
+        loss.backward()
+        for name, p in model.named_parameters():
+            if p.requires_grad and p.grad is not None:
+                assert torch.isfinite(p.grad).all(), f"Non-finite PTv3 GPU grad in {name}"

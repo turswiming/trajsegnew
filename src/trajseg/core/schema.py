@@ -70,9 +70,9 @@ class ModelConfig:
     def validate(self) -> None:
         if self.type != "deltaflow_seg":
             raise ValueError(f"Unsupported model.type '{self.type}'. Expected 'deltaflow_seg'.")
-        if self.backbone not in {"spconv", "fallback"}:
+        if self.backbone not in {"spconv", "ptv3", "fallback"}:
             raise ValueError(
-                f"Unknown model.backbone '{self.backbone}'. Expected 'spconv' or 'fallback'."
+                f"Unknown model.backbone '{self.backbone}'. Expected 'spconv', 'ptv3', or 'fallback'."
             )
         if self.query_level not in {"voxel", "point"}:
             raise ValueError(
