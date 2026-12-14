@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import torch
 
-from trajseg.core import compute_grid_size, load_config
+from trajseg.core import PointBatch, SegPrediction, compute_grid_size, load_config
 from trajseg.math import (
     ball_query_search,
     dynamic_scatter,
@@ -14,6 +14,7 @@ from trajseg.math import (
     radius_knn_batch,
 )
 from trajseg.modeling.losses.point_smooth import BallQLoss, KnnLoss, PointSmoothLoss
+from trajseg.modeling.losses.supervised import SupervisedHungarianLoss
 
 
 def test_compute_grid_size_matches_range() -> None:
@@ -175,3 +176,97 @@ def test_fused_point_smooth_loss_and_backward_exact_parity() -> None:
         ps_l2_chunk(pcs, [m.detach() for m in masks_ref]),
         atol=1e-5,
     )
+
+
+def test_voxel_compressed_supervised_hungarian_loss_exact_parity() -> None:
+    import sys
+    from pathlib import Path
+
+    scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from supervised_oracle_check import hungarian_balanced_ce_loss
+
+    torch.manual_seed(99)
+    # 2 scenes with mixed GT instances inside shared voxels + ignored small GT (< 10 pts) + eval_mask
+    n0, v0, k_slots = 80, 25, 8
+    p2v0 = torch.randint(0, v0, (n0,))
+    valid_idx0 = torch.arange(n0)
+    gt0 = torch.tensor([-1] * 35 + [0] * 20 + [1] * 18 + [2] * 7, dtype=torch.long)
+    ev0 = torch.ones(n0, dtype=torch.bool)
+    ev0[:3] = False
+
+    n1, v1 = 60, 18
+    p2v1 = torch.randint(0, v1, (n1,))
+    valid_idx1 = torch.arange(n1)
+    gt1 = torch.tensor([-1] * 30 + [5] * 25 + [9] * 5, dtype=torch.long)
+    ev1 = torch.ones(n1, dtype=torch.bool)
+
+    v_lg0 = torch.randn(k_slots, v0, requires_grad=True)
+    v_lg1 = torch.randn(k_slots, v1, requires_grad=True)
+    aux_lg0 = torch.randn(k_slots, v0, requires_grad=True)
+    aux_lg1 = torch.randn(k_slots, v1, requires_grad=True)
+
+    full_lg0 = v_lg0[:, p2v0]
+    full_lg1 = v_lg1[:, p2v1]
+    pred = SegPrediction(
+        mask_logits=[full_lg0.detach(), full_lg1.detach()],
+        pred_masks=[torch.softmax(full_lg0.detach(), dim=0), torch.softmax(full_lg1.detach(), dim=0)],
+        valid_masks=[torch.ones(n0, dtype=torch.bool), torch.ones(n1, dtype=torch.bool)],
+        voxel_points=[torch.zeros(v0, 3), torch.zeros(v1, 3)],
+        voxel_pred_masks=[torch.softmax(v_lg0.detach(), dim=0), torch.softmax(v_lg1.detach(), dim=0)],
+        point_to_voxel=[p2v0, p2v1],
+        valid_point_idxes=[valid_idx0, valid_idx1],
+        aux_voxel_logits=[[aux_lg0, aux_lg1]],
+        voxel_logits=[v_lg0, v_lg1],
+    )
+    batch = PointBatch(
+        points=[torch.zeros(n0, 3), torch.zeros(n1, 3)],
+        instance_labels=[gt0, gt1],
+        eval_masks=[ev0, ev1],
+    )
+
+    sup_loss_fn = SupervisedHungarianLoss(
+        min_points=10,
+        point_ce_weight=0.8,
+        dice_weight=0.5,
+        aux_weight=0.5,
+        unmatched_mass_weight=0.10,
+        unmatched_warmup_steps=0,
+    )
+    loss_vox, _ = sup_loss_fn(pred, batch, step=10, include_aux=True)
+    loss_vox.backward()
+    g_v0, g_aux0 = v_lg0.grad.detach().clone(), aux_lg0.grad.detach().clone()
+
+    for t in (v_lg0, v_lg1, aux_lg0, aux_lg1):
+        t.grad = None
+
+    # Point-level reference
+    flg0, flg1 = v_lg0[:, p2v0], v_lg1[:, p2v1]
+    alg0, alg1 = aux_lg0[:, p2v0], aux_lg1[:, p2v1]
+    ref_main, _ = hungarian_balanced_ce_loss(
+        [flg0, flg1],
+        [torch.softmax(flg0.detach(), dim=0), torch.softmax(flg1.detach(), dim=0)],
+        pred.valid_masks,
+        batch,
+        min_points=10,
+        dice_weight=0.5,
+        point_ce_weight=0.8,
+        unmatched_mass_weight=0.10,
+    )
+    ref_aux, _ = hungarian_balanced_ce_loss(
+        [alg0, alg1],
+        [torch.softmax(alg0.detach(), dim=0), torch.softmax(alg1.detach(), dim=0)],
+        pred.valid_masks,
+        batch,
+        min_points=10,
+        dice_weight=0.5,
+        point_ce_weight=0.8,
+        unmatched_mass_weight=0.10,
+    )
+    loss_ref = ref_main + 0.5 * ref_aux
+    loss_ref.backward()
+
+    assert torch.allclose(loss_vox.detach(), loss_ref.detach(), atol=1e-5, rtol=1e-5)
+    assert torch.allclose(g_v0, v_lg0.grad, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(g_aux0, aux_lg0.grad, atol=1e-5, rtol=1e-5)

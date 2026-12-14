@@ -79,7 +79,10 @@ class SegmentationTask(L.LightningModule):
         del batch_idx
         pred = self.model(
             batch,
-            detach_point_outputs=(self.config.loss.loss_level == "voxel"),
+            detach_point_outputs=(
+                self.config.loss.loss_level == "voxel"
+                and self.config.model.query_level == "voxel"
+            ),
         )
         loss_out = self.loss_composer(
             pred, batch, step=int(self.global_step), include_trajectory=True
@@ -90,14 +93,14 @@ class SegmentationTask(L.LightningModule):
         self.log(
             "train/total", loss_out.total.detach(), on_step=True, on_epoch=True, prog_bar=True, batch_size=bsz
         )
-        for name in ("flow_smooth", "point_smooth", "trajectory"):
+        for name in ("flow_smooth", "point_smooth", "trajectory", "supervised"):
             if name in loss_out.components:
                 self.log(
                     f"train/{name}",
                     loss_out.components[name],
                     on_step=True,
                     on_epoch=True,
-                    prog_bar=(name == "flow_smooth"),
+                    prog_bar=(name in {"flow_smooth", "supervised"}),
                     batch_size=bsz,
                 )
         for name, val in loss_out.scalars.items():
@@ -122,6 +125,15 @@ class SegmentationTask(L.LightningModule):
             "val/flow_smooth_loss", raw_flow, on_step=False, on_epoch=True, prog_bar=True, batch_size=bsz
         )
         self.log("val/point_smooth_loss", raw_ps, on_step=False, on_epoch=True, batch_size=bsz)
+        if "supervised_raw" in loss_out.components:
+            self.log(
+                "val/supervised_loss",
+                loss_out.components["supervised_raw"],
+                on_step=False,
+                on_epoch=True,
+                prog_bar=True,
+                batch_size=bsz,
+            )
 
         ev_cfg = self.config.eval
         batch_summary = self._ogc_eval.update(

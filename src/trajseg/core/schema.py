@@ -186,24 +186,40 @@ class TrajectoryConfig:
 
 
 @dataclass
+class SupervisedConfig:
+    min_points: int = 100
+    point_ce_weight: float = 0.8
+    dice_weight: float = 0.0
+    aux_weight: float = 0.5
+    unmatched_mass_weight: float = 0.10
+    unmatched_warmup_steps: int = 1500
+
+
+@dataclass
 class LossConfig:
     loss_level: str = MISSING
     flow_smooth_weight: float = MISSING
     point_smooth_weight: float = MISSING
     trajectory_weight: float = MISSING
+    supervised_weight: float = 0.0
     flow_smooth: FlowSmoothConfig = field(default_factory=FlowSmoothConfig)
     point_smooth: PointSmoothConfig = field(default_factory=PointSmoothConfig)
     trajectory: TrajectoryConfig = field(default_factory=TrajectoryConfig)
+    supervised: SupervisedConfig = field(default_factory=SupervisedConfig)
 
     def validate(self) -> None:
         if self.loss_level not in {"voxel", "point"}:
             raise ValueError(
                 f"Unknown loss.loss_level '{self.loss_level}'. Expected 'voxel' or 'point'."
             )
-        if self.flow_smooth_weight <= 0.0 and self.trajectory_weight <= 0.0:
+        if (
+            self.flow_smooth_weight <= 0.0
+            and self.trajectory_weight <= 0.0
+            and self.supervised_weight <= 0.0
+        ):
             if self.point_smooth_weight <= 0.0:
                 raise ValueError(
-                    "At least one of flow_smooth_weight, point_smooth_weight, or trajectory_weight must be > 0."
+                    "At least one of flow_smooth_weight, point_smooth_weight, trajectory_weight, or supervised_weight must be > 0."
                 )
             if self.point_smooth.warmup_start_step > 0:
                 raise ValueError(

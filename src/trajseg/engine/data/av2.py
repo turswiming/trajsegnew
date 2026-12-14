@@ -131,12 +131,14 @@ class SegTrainDataset(Dataset):
         h5_cache_size: int = 8,
         remove_ground: bool = False,
         ground_sensor_height: float = 1.85,
+        load_instance_label: bool = False,
     ) -> None:
         self.data_dir = str(data_dir)
         self.point_cloud_range = tuple(float(v) for v in point_cloud_range)
         self.trajectory_steps = tuple(int(s) for s in trajectory_steps)
         self.remove_ground = bool(remove_ground)
         self.ground_sensor_height = float(ground_sensor_height)
+        self.load_instance_label = bool(load_instance_label)
         self._ground_filter = (
             PatchworkGroundFilter(sensor_height=ground_sensor_height)
             if self.remove_ground
@@ -238,10 +240,20 @@ class SegTrainDataset(Dataset):
             multi_flows = np.stack(multi_flows_list, axis=0)
             multi_flow_valid = np.asarray(valid_list, dtype=bool)
 
+        instance_label: np.ndarray | None = None
+        if self.load_instance_label:
+            if "instance_label" not in group:
+                raise KeyError(
+                    f"load_instance_label=True requires 'instance_label' in {file_path}[{group_name}]"
+                )
+            instance_label = group["instance_label"][:]
+
         bbox_mask = _bounding_box_mask(points, self.point_cloud_range)
         if not bbox_mask.all():
             points = points[bbox_mask]
             flow = flow[bbox_mask]
+            if instance_label is not None:
+                instance_label = instance_label[bbox_mask]
             if multi_flows is not None:
                 multi_flows = multi_flows[:, bbox_mask]
 
@@ -256,6 +268,8 @@ class SegTrainDataset(Dataset):
             )
             points = points[ng_mask]
             flow = flow[ng_mask]
+            if instance_label is not None:
+                instance_label = instance_label[ng_mask]
             if multi_flows is not None:
                 multi_flows = multi_flows[:, ng_mask]
 
@@ -263,6 +277,10 @@ class SegTrainDataset(Dataset):
             "pc": torch.from_numpy(np.ascontiguousarray(points)).float(),
             "flow": torch.from_numpy(np.ascontiguousarray(flow)).float(),
         }
+        if instance_label is not None:
+            sample["instance_label"] = torch.from_numpy(
+                np.ascontiguousarray(instance_label)
+            ).long()
         if multi_flows is not None and multi_flow_valid is not None:
             sample["multi_flows"] = torch.from_numpy(np.ascontiguousarray(multi_flows)).float()
             sample["multi_flow_valid"] = torch.from_numpy(multi_flow_valid)

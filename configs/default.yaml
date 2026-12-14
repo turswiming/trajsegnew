@@ -73,6 +73,7 @@ loss:
   flow_smooth_weight: 1.0
   point_smooth_weight: 0.0005
   trajectory_weight: 0.0
+  supervised_weight: 0.0
 
   flow_smooth:
     max_flow_norm: 4.0         # Physical speed sanity filter (m/frame, ~144 km/h; excludes 0.002% AV2 spikes)
@@ -105,6 +106,14 @@ loss:
     downsample_ratio: 1
     damping: 1.0e-3
     differentiable_gn_step: true
+
+  supervised:
+    min_points: 100
+    point_ce_weight: 0.8
+    dice_weight: 0.0
+    aux_weight: 0.5
+    unmatched_mass_weight: 0.10
+    unmatched_warmup_steps: 1500
 
 eval:
   min_instance_points: 100

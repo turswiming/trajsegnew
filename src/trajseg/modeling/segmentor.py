@@ -428,6 +428,7 @@ class DeltaFlowSeg(nn.Module):
         out_probs: list[Tensor] = []
         out_valid: list[Tensor] = []
         out_voxel_probs: list[Tensor] = []
+        out_voxel_logits: list[Tensor] | None = [] if self.query_level == "voxel" else None
 
         with torch.amp.autocast(device_type=device.type, enabled=False):
             for b in range(batch_size):
@@ -472,6 +473,8 @@ class DeltaFlowSeg(nn.Module):
                         v_probs = torch.empty((num_slots, 0), dtype=torch.float32, device=device)
                         full_probs = F.softmax(full_logits, dim=0)
                     out_voxel_probs.append(v_probs)
+                    assert out_voxel_logits is not None
+                    out_voxel_logits.append(v_logits)
                 else:
                     comb_b = point_features_list[b]
                     if comb_b.shape[0] > 0:
@@ -503,4 +506,5 @@ class DeltaFlowSeg(nn.Module):
             point_to_voxel=point_to_voxel_list,
             valid_point_idxes=valid_point_idxes_list,
             aux_voxel_logits=aux_voxel_logits,
+            voxel_logits=out_voxel_logits,
         )

@@ -11,6 +11,7 @@ from torch import Tensor
 from trajseg.core import LossConfig, LossOutput, PointBatch, SegPrediction
 from trajseg.modeling.losses.flow_smooth import FlowSmoothLoss
 from trajseg.modeling.losses.point_smooth import PointSmoothLoss
+from trajseg.modeling.losses.supervised import SupervisedHungarianLoss
 from trajseg.modeling.losses.trajectory import TrajectoryLoss3D
 
 
@@ -55,6 +56,11 @@ class LossComposer(nn.Module):
         )
         self.trajectory: TrajectoryLoss3D | None = (
             TrajectoryLoss3D(**asdict(cfg.trajectory)) if cfg.trajectory_weight > 0.0 else None
+        )
+        self.supervised: SupervisedHungarianLoss | None = (
+            SupervisedHungarianLoss(**asdict(cfg.supervised))
+            if cfg.supervised_weight > 0.0
+            else None
         )
 
     def point_smooth_weight(self, step: int) -> float:
@@ -166,5 +172,17 @@ class LossComposer(nn.Module):
             weighted_traj = self.cfg.trajectory_weight * raw_traj
             total = total + weighted_traj
             components["trajectory"] = weighted_traj.detach()
+
+        if self.cfg.supervised_weight > 0.0 and self.supervised is not None and batch.instance_labels is not None:
+            raw_sup, mean_g = self.supervised(
+                pred, batch, step=step, include_aux=include_trajectory
+            )
+            weighted_sup = self.cfg.supervised_weight * raw_sup
+            total = total + weighted_sup
+            components["supervised"] = weighted_sup.detach()
+            components["supervised_raw"] = raw_sup.detach()
+            scalars["matched_gt_count"] = mean_g
+            if "flow_smooth_raw" not in components:
+                components["flow_smooth_raw"] = raw_sup.detach()
 
         return LossOutput(total=total, components=components, scalars=scalars)

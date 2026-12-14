@@ -99,6 +99,7 @@ class SegmentationDataModule(L.LightningDataModule):
                 h5_cache_size=data_cfg.h5_cache_size,
                 remove_ground=data_cfg.remove_ground,
                 ground_sensor_height=data_cfg.ground_sensor_height,
+                load_instance_label=(self.config.loss.supervised_weight > 0.0),
             )
             if len(base_train) == 0:
                 raise FileNotFoundError(
