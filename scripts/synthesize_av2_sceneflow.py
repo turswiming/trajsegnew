@@ -498,7 +498,7 @@ def main() -> None:
     hf_pref = (args.hf_prefix or f"seg_{args.split}").strip("/")
     existing_remote: set[str] = set()
     if args.hf_repo:
-        from huggingface_hub import CommitOperationAdd, HfApi
+        from huggingface_hub import HfApi
 
         hf_api = HfApi()
         for f in hf_api.list_repo_files(repo_id=args.hf_repo, repo_type="dataset"):
@@ -528,40 +528,51 @@ def main() -> None:
     total_frames = 0
     local_index_entries: list[tuple[str, str]] = []
     hf_staged_files: list[tuple[str, Path]] = []
+    hf_upload_pool = ThreadPoolExecutor(max_workers=1) if hf_api is not None else None
+    hf_upload_futs: list = []
 
-    def _flush_hf_batch() -> None:
-        if hf_api is None or not hf_staged_files:
-            return
+    def _upload_batch_job(batch_files: list[tuple[str, Path]], idx_snapshot: bytes | None) -> None:
+        assert hf_api is not None
         from huggingface_hub import CommitOperationAdd
 
         t_up = time.time()
         ops = [
             CommitOperationAdd(path_in_repo=f"{hf_pref}/{lid}.h5", path_or_fileobj=str(p))
-            for lid, p in hf_staged_files
+            for lid, p in batch_files
         ]
-        if local_index_entries:
+        if idx_snapshot is not None:
             ops.append(
                 CommitOperationAdd(
                     path_in_repo=f"{hf_pref}/shard_index_{args.shard_idx:02d}.pkl",
-                    path_or_fileobj=pickle.dumps(local_index_entries),
+                    path_or_fileobj=idx_snapshot,
                 )
             )
         _hf_commit_with_retry(
             hf_api,
             args.hf_repo,
             ops,
-            commit_message=f"data({hf_pref}): shard {args.shard_idx}/{args.num_shards} +{len(hf_staged_files)} logs",
+            commit_message=f"data({hf_pref}): shard {args.shard_idx}/{args.num_shards} +{len(batch_files)} logs",
         )
-        bytes_up = sum(p.stat().st_size for _, p in hf_staged_files if p.exists())
+        bytes_up = sum(p.stat().st_size for _, p in batch_files if p.exists())
         print(
-            f"[HF-UPLOAD shard={args.shard_idx}] Committed {len(hf_staged_files)} logs "
+            f"[HF-UPLOAD shard={args.shard_idx}] Committed {len(batch_files)} logs "
             f"({bytes_up / (1024**3):.2f} GiB) in {time.time() - t_up:.1f}s",
             flush=True,
         )
         if args.output_dir is None:
-            for _, p in hf_staged_files:
+            for _, p in batch_files:
                 p.unlink(missing_ok=True)
+
+    def _flush_hf_batch() -> None:
+        if hf_api is None or hf_upload_pool is None or not hf_staged_files:
+            return
+        # Backpressure: keep at most 2 upload batches in flight so temp disk stays bounded
+        while len(hf_upload_futs) >= 2:
+            hf_upload_futs.pop(0).result()
+        batch_copy = list(hf_staged_files)
         hf_staged_files.clear()
+        snap = pickle.dumps(local_index_entries) if local_index_entries else None
+        hf_upload_futs.append(hf_upload_pool.submit(_upload_batch_job, batch_copy, snap))
 
     with ProcessPoolExecutor(
         max_workers=args.workers,
@@ -613,20 +624,12 @@ def main() -> None:
     if hf_api is not None:
         if hf_staged_files:
             _flush_hf_batch()
-        elif local_index_entries:
-            from huggingface_hub import CommitOperationAdd
-
-            _hf_commit_with_retry(
-                hf_api,
-                args.hf_repo,
-                [
-                    CommitOperationAdd(
-                        path_in_repo=f"{hf_pref}/shard_index_{args.shard_idx:02d}.pkl",
-                        path_or_fileobj=pickle.dumps(local_index_entries),
-                    )
-                ],
-                commit_message=f"data({hf_pref}): shard {args.shard_idx} index ({len(local_index_entries)} frames)",
-            )
+        for fut in hf_upload_futs:
+            fut.result()
+        if hf_upload_pool is not None:
+            hf_upload_pool.shutdown(wait=True)
+        if local_index_entries and not existing_remote:
+            pass
     if gcs_bucket_obj is not None and local_index_entries:
         pref = args.gcs_prefix.rstrip("/")
         gcs_bucket_obj.blob(f"{pref}/shard_index_{args.shard_idx:02d}.pkl").upload_from_string(
