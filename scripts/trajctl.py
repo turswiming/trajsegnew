@@ -118,12 +118,12 @@ def _send_ctl_command(session: str, payload: dict[str, object], *, config_path: 
         raise RuntimeError(f"Failed to deliver command.json:\n{res.stderr}")
 
 
-def cmd_submit(args: argparse.Namespace) -> None:
+def cmd_submit(args: argparse.Namespace, *, action: str = "switch") -> None:
     sha = cmd_deploy(args)
     _send_ctl_command(
         args.session,
         {
-            "action": "switch",
+            "action": action,
             "exp_id": args.exp_id,
             "git_commit": sha,
             "git_tag": f"exp/{args.exp_id}",
@@ -133,7 +133,8 @@ def cmd_submit(args: argparse.Namespace) -> None:
         },
         config_path=args.colab_config,
     )
-    print(f"[trajctl] Submitted {args.exp_id} (commit={sha[:12]}) to {args.session}", flush=True)
+    verb = "Enqueued" if action == "enqueue" else "Submitted"
+    print(f"[trajctl] {verb} {args.exp_id} (commit={sha[:12]}) to {args.session}", flush=True)
 
 
 def cmd_status(args: argparse.Namespace) -> None:
@@ -198,6 +199,12 @@ def main() -> None:
     p_sub.add_argument("--allow-dirty", action="store_true")
     p_sub.add_argument("overrides", nargs="*")
 
+    p_enq = sub.add_parser("enqueue", help="Deploy clean git commit and queue experiment to auto-start after active run.")
+    p_enq.add_argument("exp_id")
+    p_enq.add_argument("--hf-runs-repo", default=DEFAULT_HF_RUNS_REPO)
+    p_enq.add_argument("--allow-dirty", action="store_true")
+    p_enq.add_argument("overrides", nargs="*")
+
     sub.add_parser("status", help="Read worker status, GPU VRAM/utilization, and disk via SSH.")
 
     p_tail = sub.add_parser("tail", help="Tail active or named experiment train.log via SSH.")
@@ -217,7 +224,9 @@ def main() -> None:
     if args.subcmd == "deploy":
         cmd_deploy(args)
     elif args.subcmd == "submit":
-        cmd_submit(args)
+        cmd_submit(args, action="switch")
+    elif args.subcmd == "enqueue":
+        cmd_submit(args, action="enqueue")
     elif args.subcmd == "status":
         cmd_status(args)
     elif args.subcmd == "tail":

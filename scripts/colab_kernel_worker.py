@@ -122,6 +122,7 @@ def main() -> None:
     active_job: dict[str, Any] | None = None
     active_log_fh: Any = None
     active_syncer: HfRunSyncer | None = None
+    job_queue: list[dict[str, Any]] = []
     last_cmd_id: str = ""
     last_heartbeat = time.time()
     last_status_write = 0.0
@@ -223,9 +224,20 @@ def main() -> None:
                     last_cmd_id = cid
                     action = str(cmd_data.get("action", ""))
                     if action in {"run", "switch"}:
+                        job_queue.clear()
                         _stop_active("switch")
                         _start_job(cmd_data)
+                    elif action == "enqueue":
+                        if active_proc is None:
+                            _start_job(cmd_data)
+                        else:
+                            job_queue.append(cmd_data)
+                            print(
+                                f"[WORKER] Queued {cmd_data.get('exp_id')} (queue_len={len(job_queue)})",
+                                flush=True,
+                            )
                     elif action == "stop":
+                        job_queue.clear()
                         _stop_active("user_stop")
                     elif action == "sync_now" and active_job and active_syncer:
                         n_s = active_syncer.sync(active_job["exp_id"], RUNS_ROOT / active_job["exp_id"], force=True)
@@ -260,6 +272,13 @@ def main() -> None:
                 rc = active_proc.returncode
                 print(f"[WORKER] Job {active_job['exp_id'] if active_job else '?'} exited rc={rc}", flush=True)
                 _stop_active(f"exited_{rc}")
+                if job_queue:
+                    next_job = job_queue.pop(0)
+                    print(
+                        f"[WORKER] Auto-starting queued job {next_job.get('exp_id')} (remaining={len(job_queue)})",
+                        flush=True,
+                    )
+                    _start_job(next_job)
 
         # 3. Validation-aligned HF commit (debounced >= 150s)
         if active_job is not None and active_syncer is not None and (
@@ -282,6 +301,7 @@ def main() -> None:
                     "exp_id": active_job["exp_id"] if active_job else None,
                     "git_commit": active_job["git_commit"] if active_job else None,
                     "pid": active_proc.pid if active_proc else None,
+                    "queued_exps": [str(j.get("exp_id", "")) for j in job_queue],
                     "gpu": gpu_info,
                     "latest_line": latest_line,
                     "last_hf_sync": active_syncer.last_commit_ts if active_syncer else None,
