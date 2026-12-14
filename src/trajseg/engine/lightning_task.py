@@ -62,9 +62,15 @@ class SegmentationTask(L.LightningModule):
             bottleneck_attn=m.bottleneck_attn,
         )
 
+    def _resolve_total_steps(self) -> int | None:
+        if self._total_steps is None and self.trainer is not None and self.trainer.estimated_stepping_batches:
+            est = int(self.trainer.estimated_stepping_batches)
+            ms = int(self.config.training.max_steps)
+            self._total_steps = min(est, ms) if ms > 0 else est
+        return self._total_steps
+
     def on_fit_start(self) -> None:
-        if self.trainer is not None and self.trainer.estimated_stepping_batches:
-            self._total_steps = int(self.trainer.estimated_stepping_batches)
+        self._resolve_total_steps()
 
     def forward(self, batch: PointBatch) -> SegPrediction:
         return self.model(batch)
@@ -158,7 +164,7 @@ class SegmentationTask(L.LightningModule):
 
         def lr_lambda(step: int) -> float:
             eff_warmup = warmup_steps
-            total_steps = self._total_steps
+            total_steps = self._resolve_total_steps()
             if warmup_epochs > 0 and total_steps and self.trainer and self.trainer.max_epochs:
                 eff_warmup = int(warmup_epochs * (total_steps / self.trainer.max_epochs))
             if step < eff_warmup:

@@ -88,6 +88,7 @@ def build_trainer(
 
     trainer = L.Trainer(
         max_epochs=config.training.num_epochs,
+        max_steps=config.training.max_steps,
         accelerator=accelerator,
         devices=1,
         precision=config.training.precision,

@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import lightning as L
+import torch
 
 from trajseg.core import ExperimentConfig, load_config
 from trajseg.engine import build_datamodule, build_task, build_trainer, setup_logger
@@ -30,12 +31,21 @@ def run_training(config: ExperimentConfig, use_synthetic: bool = False) -> Path:
     logger.info("Resolved config:\n%s", config.to_yaml())
 
     task = build_task(config)
+    init_ckpt = config.training.init_checkpoint
+    resume_ckpt = config.training.resume_checkpoint
+    if init_ckpt is not None and str(init_ckpt) != "null":
+        if resume_ckpt is not None and str(resume_ckpt) != "null":
+            raise ValueError("Cannot set both training.init_checkpoint and training.resume_checkpoint.")
+        ckpt_payload = torch.load(str(init_ckpt), map_location="cpu", weights_only=False)
+        state_dict = ckpt_payload["state_dict"] if "state_dict" in ckpt_payload else ckpt_payload
+        task.load_state_dict(state_dict, strict=True)
+        logger.info("Initialized model weights from %s (fresh optimizer & scheduler)", init_ckpt)
+
     datamodule = build_datamodule(config, use_synthetic=use_synthetic)
     trainer, ckpt_loss_cb, ckpt_miou_cb = build_trainer(
         config, log_dir=log_dir, ckpt_dir=ckpt_dir
     )
 
-    resume_ckpt = config.training.resume_checkpoint
     if resume_ckpt is not None and str(resume_ckpt) != "null":
         trainer.fit(task, datamodule=datamodule, ckpt_path=str(resume_ckpt))
     else:

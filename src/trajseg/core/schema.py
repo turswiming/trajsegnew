@@ -251,6 +251,8 @@ class TrainingConfig:
     val_max_batches: int = MISSING
     log_every_n_steps: int = MISSING
     save_top_k: int = MISSING
+    max_steps: int = -1
+    init_checkpoint: str | None = None
     resume_checkpoint: str | None = MISSING
     lr_scheduler: LRSchedulerConfig = field(default_factory=LRSchedulerConfig)
 
