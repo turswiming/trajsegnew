@@ -849,3 +849,68 @@ def test_checkpoint_roundtrip_and_datamodule_augment_toggle(tmp_path: Path) -> N
     loaded_task = SegmentationTask.load_from_checkpoint(str(ckpt_path), config=cfg)
     for k, v in task.model.state_dict().items():
         assert torch.allclose(v, loaded_task.model.state_dict()[k], atol=1e-6), f"Mismatch in {k}"
+
+
+def test_single_frame_h5_ng_packbits_and_memmap_ground_masks(tmp_path: Path) -> None:
+    """Verify SegTrainDataset/SegValDataset support single-frame lidar+flow, ng_packbits, and memmap."""
+    import h5py
+    import numpy as np
+
+    from trajseg.engine import SegTrainDataset, SegValDataset
+
+    train_dir = tmp_path / "train_10hz"
+    val_dir = tmp_path / "val_10hz"
+    train_dir.mkdir()
+    val_dir.mkdir()
+
+    pts = np.array(
+        [
+            [5.0, 1.0, -1.85],   # ground (filtered out)
+            [6.0, -1.0, 0.40],   # valid non-ground
+            [7.0, 2.0, 0.80],    # disappearing cuboid (flow_is_valid=False -> NaN flow)
+        ],
+        dtype=np.float32,
+    )
+    fl = np.array([[0.1, 0.0, 0.0], [0.5, 0.2, 0.0], [0.9, 0.0, 0.0]], dtype=np.float32)
+    valid = np.array([True, True, False], dtype=bool)
+    ng = np.array([False, True, True], dtype=bool)
+
+    with h5py.File(train_dir / "log0.h5", "w") as hf:
+        g = hf.create_group("100")
+        g.create_dataset("lidar", data=pts)
+        g.create_dataset("flow", data=fl)
+        g.create_dataset("flow_is_valid", data=valid)
+        ds = g.create_dataset("ng_packbits", data=np.packbits(ng))
+        ds.attrs["n_points"] = 3
+
+    # Pre-baked in-group ng_packbits works without invoking Patchwork++ C++ binary
+    ds_tr = SegTrainDataset(train_dir, remove_ground=True)
+    assert len(ds_tr) == 1
+    s_tr = ds_tr[0]
+    assert s_tr["pc"].shape == (2, 3)
+    assert torch.allclose(s_tr["pc"][0], torch.tensor([6.0, -1.0, 0.40]))
+    assert torch.isfinite(s_tr["flow"][0]).all()
+    assert torch.isnan(s_tr["flow"][1]).all()
+
+    # Sidecar ng_masks.bin + ng_offsets.npz memmap on SegValDataset
+    with h5py.File(val_dir / "vlog0.h5", "w") as hf:
+        g = hf.create_group("200")
+        g.create_dataset("lidar", data=pts)
+        g.create_dataset("flow", data=fl)
+        g.create_dataset("instance_label", data=np.array([-1, 0, 0], dtype=np.int16))
+        g.create_dataset("eval_mask", data=np.array([True, True, True], dtype=bool))
+
+    packed = np.packbits(ng).tobytes()
+    (val_dir / "ng_masks.bin").write_bytes(packed)
+    np.savez(
+        val_dir / "ng_offsets.npz",
+        offsets=np.array([0, len(packed)], dtype=np.int64),
+        counts=np.array([3], dtype=np.int32),
+        pc_range=np.array([-51.2, -51.2, -3.0, 51.2, 51.2, 4.2], dtype=np.float64),
+        sensor_height=np.array([1.85], dtype=np.float64),
+    )
+
+    ds_val = SegValDataset(val_dir, remove_ground=True)
+    s_val = ds_val[0]
+    assert s_val["pc"].shape == (3, 3)
+    assert torch.equal(s_val["input_mask"], torch.tensor([False, True, True]))
