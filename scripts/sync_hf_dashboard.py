@@ -164,13 +164,18 @@ def main() -> None:
     tb_logs.mkdir(parents=True, exist_ok=True)
 
     while True:
-        n_files = 0
-        if args.hf_repo:
-            n_files += pull_from_hf(args.hf_repo, args.experiments or None, tb_logs)
-        elif args.experiments and os.path.exists(os.path.expanduser(args.gcs_sa)):
-            n_files += pull_from_gcs(args.gcs_bucket, args.gcs_sa, args.experiments, tb_logs)
-        n_aim = incremental_sync_aim(args.aim_dir, args.experiments or None) if args.sync_aim else 0
-        print(f"[DASH-SYNC] files={n_files}, new_aim_points={n_aim}", flush=True)
+        try:
+            n_files = 0
+            if args.hf_repo:
+                n_files += pull_from_hf(args.hf_repo, args.experiments or None, tb_logs)
+            elif args.experiments and os.path.exists(os.path.expanduser(args.gcs_sa)):
+                n_files += pull_from_gcs(args.gcs_bucket, args.gcs_sa, args.experiments, tb_logs)
+            n_aim = incremental_sync_aim(args.aim_dir, args.experiments or None) if args.sync_aim else 0
+            print(f"[DASH-SYNC] files={n_files}, new_aim_points={n_aim}", flush=True)
+        except Exception as exc:
+            if args.interval <= 0:
+                raise
+            print(f"[DASH-SYNC] Transient network warning (will retry): {exc}", flush=True)
         if args.interval <= 0:
             break
         time.sleep(args.interval)
