@@ -21,6 +21,8 @@ import xml.etree.ElementTree as ET
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 
+os.environ.setdefault("HDF5_USE_FILE_LOCKING", "FALSE")
+
 import h5py
 import numpy as np
 import pyarrow.feather as feather
@@ -253,11 +255,11 @@ def process_one_log(
     split: str,
     log_id: str,
     out_h5_path: Path,
-) -> int:
+) -> list[str]:
     base_prefix = f"datasets/av2/sensor/{split}/{log_id}"
     sweeps = list_s3_lidar_sweeps(sess, split, log_id)
     if len(sweeps) < 2:
-        return 0
+        return []
 
     meta_keys = {
         "cal": f"{base_prefix}/calibration/egovehicle_SE3_sensor.feather",
@@ -282,7 +284,7 @@ def process_one_log(
         sweep_bytes = {ts: fut.result() for ts, fut in sw_futs.items()}
 
     if cal_bytes is None or pose_bytes is None:
-        return 0
+        return []
 
     cal_tbl = feather.read_table(io.BytesIO(cal_bytes))
     names = cal_tbl["sensor_name"].to_pylist()
@@ -345,7 +347,7 @@ def process_one_log(
 
     out_h5_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = out_h5_path.with_suffix(".h5.tmp")
-    written = 0
+    written_keys: list[str] = []
     with h5py.File(tmp_path, "w") as hf:
         for res in pool.map(_synthesize_single_pair, pair_tasks, chunksize=8):
             if res is None:
@@ -358,13 +360,13 @@ def process_one_log(
             grp.create_dataset("instance_label", data=inst_crop, compression="lzf", shuffle=True)
             ng_ds = grp.create_dataset("ng_packbits", data=ng_packed)
             ng_ds.attrs["n_points"] = int(pc_crop.shape[0])
-            written += 1
+            written_keys.append(key)
 
-    if written > 0:
+    if written_keys:
         os.replace(tmp_path, out_h5_path)
     elif tmp_path.exists():
         tmp_path.unlink()
-    return written
+    return sorted(written_keys)
 
 
 def build_gcs_index(gcs_bucket: str, gcs_prefix: str, gcs_sa: str, index_name: str = "index_train.pkl") -> int:
@@ -581,13 +583,12 @@ def main() -> None:
                 out_p = Path(tempfile.gettempdir()) / f"av2_synth_{args.shard_idx}_{lid}.h5"
 
             t_log = time.time()
-            n_fr = process_one_log(sess, pool, args.split, lid, out_p)
+            keys = process_one_log(sess, pool, args.split, lid, out_p)
+            n_fr = len(keys)
             total_frames += n_fr
             done_logs += 1
 
             if n_fr > 0 and out_p.exists():
-                with h5py.File(out_p, "r") as hf:
-                    keys = sorted(hf.keys())
                 local_index_entries.extend((f"{lid}.h5", k) for k in keys)
 
                 if gcs_bucket_obj is not None:

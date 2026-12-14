@@ -35,11 +35,15 @@
    - **核心判断**：跨百米尺度的离散静态背景（道路两侧建筑、护栏、杆状物、植被）在物理空间本就不连通，强行用全局 Loss 逼迫神经网络把整帧静态背景塞进同一个 Slot，容易违背局部几何特征并误吞路边静止小车；这更适合作为**推理/评测阶段的后处理（Post-Processing）**而非神经网络前向职责。
    - **后处理候选方向（待排查）**：(a) 基于估计的 $(R_k, t_k) \approx (R_{\text{ego}}, t_{\text{ego}})$ + 空间跨度/非紧凑度（bounding-box extent / eigenvalue aspect ratio）合并/剔除大尺度静态背景 Voronoi 槽；(b) 实例槽内部的 3D 连通域拆分（DBSCAN / Voxel Connected Components）与小碎块滤除；(c) 多轮 Self-Training 伪标签提取时结合上述几何后处理清洗静态背景。
 
-## 5. [待办 / 暂缓] Infrastructure 工程改进清单（后续集中统一治理）
-1. **远端训练守护与日志流彻底解耦**：当前通过 `colab exec` 托管子进程虽然保住了 Colab Kernel 活跃度，但本机 Wi-Fi / DNS 闪断会导致本地 CLI WebSocket 断连（`RuntimeError: Connection was lost`），且多客户端重连需避让忙碌 Kernel。后续改为远端独立 Supervisor + 轻量状态心跳文件，使本机断网重连只做无状态增量拉流。
-2. **Aim 与 TensorBoard 无重启增量流式同步**：当前 `sync_tb_to_aim.py` 采用全量重建 `.aim` 目录（需重启 `aim up` 进程）；后续改为记录每个实验最后导入的 `step` 游标做增量 `Run(run_hash=...)` 写入，或直接在 Lightning `Callback` 中双写，实现网页零刷新/零重启实时追平。
-3. **非地面点云紧凑缓存跨进程复用**：当前 `SegTrainDataset` / `SegValDataset` 的按位压缩 `pypatchworkpp` 掩码缓存在 DataLoader Worker 进程内存中（单次训练第 2 轮起零开销，但新实验重启进程时第 1 轮仍需重算一次）；后续可将 `packbits` 掩码落盘为旁路 `.ngmask.npz` 或写入紧凑 `.h5`，彻底消除新实验首轮 CPU 预热。
-4. **Checkpoint 结构版本化与旧实验兼容加载**：为模型投影头/配置 schema 增加显式版本号，使 `trajseg-eval` 评测早期历史实验（如 `EXP010` 旧版无 `LayerNorm` 投影头）时无需外部适配脚本。
+## 5. [已落地代码 + 全量数据流式合成中] Infrastructure 升级与全量 10Hz 数据底座
+1. **双通道解耦控制面 (`scripts/trajctl.py` + `scripts/colab_kernel_worker.py`)**：Kernel 常驻 `BUSY` 循环防空闲回收 + 0 秒 `IDLE` 热切实验；控制面走带外 `colab ssh`（自动 `--force` 恢复 429）与 `colab upload`，随时非阻塞秒查 `status / tail / deploy / submit / stop`。
+2. **Git 即唯一版本系统（零业务兼容多态）**：`trajctl` 强制校验干净 Git 工作区，基于 `git archive HEAD` 纯净投递并写入 `manifest.json`；历史 Checkpoint 通过 `trajctl eval-history --commit <sha>` 临时 `git worktree` 原生评测，核心模型代码零历史兼容分支。
+3. **Hugging Face Pro 双仓底座**：
+   - Public Dataset：`floatshell/av2-trajseg-compact`（`CC-BY-NC-SA-4.0`，含 `seg_val` + 正在由 5 节点 52 核并发合成直推的全量 `10 Hz` `seg_train` **~10.9 万帧 [`5×` 规模]** 单帧 Scene Flow GT）；
+   - Private Runs：`floatshell/trajseg-runs`（按验证节点对齐批量 Commit 防限流，含 `manifest.json + tfevents + checkpoints`）。
+4. **地面掩码离线预烘焙 (`scripts/bake_ground_masks.py` + HDF5 内嵌 `ng_packbits`)**：`seg_val` 已烘焙 `46.51 MiB` `ng_masks.bin` (`np.memmap` 跨进程零拷贝共享)，新 `10 Hz` `seg_train` 每帧直接内嵌 `ng_packbits`，彻底消除新实验首轮与全量评测的 C++ `pypatchworkpp` 开销。
+5. **游标式增量看板同步 (`scripts/sync_hf_dashboard.py`)**：通过 `aim_cursor.json` 记录各实验各指标 `max_step` 增量追加写 Aim `Run`，告别删 `.aim` 与重启 `aim up`。
+6. **[未来 TODO] 纯自监督 Scene Flow 百万帧级扩充**：当前先用官方 AV2 Sensor 全量 `10 Hz` Scene Flow GT（~10.9 万帧）打通大规模自监督分割训练；后续换上**纯自监督 Scene Flow 模型**，对无标注 **AV2 LiDAR 数据集（20,000 场景 / ~320 万帧）+ Sensor 全集**做全量流场推理扩充数据集。
 
 ## 4. 监督学习上限推进完整实验台账（AV2 `seg_val` 120 训练场景 / 30 独立盲测场景）
 | 实验编号 | 核心设定 | 参数量 | `val/miou` | `mov` | `sta` | `AP50` | `PQ50` | `F150` | `Prec50` / `Rec50` | `RI` | `act` |
