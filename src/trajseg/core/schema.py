@@ -167,10 +167,10 @@ class PointSmoothConfig:
     ball_q_loss_params: NeighborLossConfig = field(default_factory=NeighborLossConfig)
 
     def validate(self) -> None:
-        if self.knn_backend not in {"keops", "chunked", "pytorch3d"}:
+        if self.knn_backend not in {"spatial_hash", "keops", "chunked", "pytorch3d"}:
             raise ValueError(
                 f"Unknown loss.point_smooth.knn_backend '{self.knn_backend}'. "
-                "Expected 'keops', 'chunked', or 'pytorch3d'."
+                "Expected 'spatial_hash', 'keops', 'chunked', or 'pytorch3d'."
             )
 
 

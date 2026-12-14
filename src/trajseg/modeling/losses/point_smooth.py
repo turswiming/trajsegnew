@@ -10,7 +10,37 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
 
-from trajseg.math import gather_neighbors, knn_search, validate_knn_backend
+from trajseg.math import gather_neighbors, knn_search, radius_knn_batch, validate_knn_backend
+
+
+class _FusedL1NeighborAutograd(torch.autograd.Function):
+    """Memory-lean O(M*K) exact autograd for weighted L1 neighbor consistency across a whole batch.
+
+    Eliminates materializing `[B, K_slots, N, K_nbr]` (`~20+ GiB` FP32 activation tensors) by
+    accumulating coalesced `[M, K_slots]` row differences over the `K_nbr` neighbor columns.
+    """
+
+    @staticmethod
+    def forward(ctx: Any, all_masks: Tensor, nbr_idx: Tensor, edge_w: Tensor) -> Tensor:
+        total = all_masks.new_zeros(())
+        for j in range(nbr_idx.shape[1]):
+            idx_j = nbr_idx[:, j]
+            diff_l1 = (all_masks - all_masks.index_select(0, idx_j)).abs().sum(dim=-1)
+            total = total + (diff_l1 * edge_w[:, j]).sum()
+        ctx.save_for_backward(all_masks, nbr_idx, edge_w)
+        return total
+
+    @staticmethod
+    def backward(ctx: Any, grad_out: Tensor) -> tuple[Tensor, None, None]:
+        all_masks, nbr_idx, edge_w = ctx.saved_tensors
+        grad_m = torch.zeros_like(all_masks)
+        for j in range(nbr_idx.shape[1]):
+            idx_j = nbr_idx[:, j]
+            wj = (edge_w[:, j] * grad_out).unsqueeze(-1)
+            s = torch.sign(all_masks - all_masks.index_select(0, idx_j)).mul_(wj)
+            grad_m.add_(s)
+            grad_m.index_add_(0, idx_j, s.neg_())
+        return grad_m, None, None
 
 
 def _neighbor_consistency_loss(
@@ -130,7 +160,7 @@ class PointSmoothLoss(nn.Module):
         self,
         w_knn: float = 3.0,
         w_ball_q: float = 1.0,
-        knn_backend: str = "chunked",
+        knn_backend: str = "spatial_hash",
         max_points: int | None = None,
         knn_loss_params: dict[str, Any] | None = None,
         ball_q_loss_params: dict[str, Any] | None = None,
@@ -150,33 +180,132 @@ class PointSmoothLoss(nn.Module):
 
         device = masks[0].device
         k_max = max(self.knn_loss.k, self.ball_q_loss.k)
-        losses: list[Tensor] = []
+        r_max = max(self.knn_loss.radius, self.ball_q_loss.radius)
+
+        can_fuse_l1 = (
+            not self.knn_loss.cross_entropy
+            and not self.ball_q_loss.cross_entropy
+            and self.knn_loss.loss_norm == 1
+            and self.ball_q_loss.loss_norm == 1
+        )
 
         # Run neighbor mask differences & 25k-voxel reductions in FP32 to avoid BF16 summation loss.
         with torch.amp.autocast(device_type=device.type, enabled=False):
+            valid_pcs: list[Tensor] = []
+            valid_masks: list[Tensor] = []
             for pc, mask in zip(pcs, masks, strict=True):
-                n_pts = pc.shape[0]
+                n_pts = int(pc.shape[0])
                 if n_pts == 0:
                     continue
-
                 pc_dev = pc.to(device=device, dtype=torch.float32)
                 mask_dev = mask.to(device=device, dtype=torch.float32)
                 if self.max_points is not None and n_pts > self.max_points:
                     perm = torch.randperm(n_pts, device=device)[: self.max_points]
                     pc_dev = pc_dev[perm]
                     mask_dev = mask_dev[:, perm]
+                valid_pcs.append(pc_dev)
+                valid_masks.append(mask_dev)
 
-                pc_b = pc_dev.unsqueeze(0)  # [1, M, 3]
-                mask_b = mask_dev.permute(1, 0).unsqueeze(0)  # [1, M, K]
-                # Single shared KNN pass serves both KnnLoss and BallQLoss (2x faster).
-                precomputed = knn_search(pc_b, k=k_max, backend=self.knn_backend)
-
-                sample_loss = (
-                    self.w_knn * self.knn_loss(pc_b, mask_b, precomputed=precomputed)
-                    + self.w_ball_q * self.ball_q_loss(pc_b, mask_b, precomputed=precomputed)
-                )
-                losses.append(sample_loss)
-
-            if not losses:
+            if not valid_pcs:
                 return torch.tensor(0.0, device=device, dtype=torch.float32)
+
+            if can_fuse_l1:
+                return self._forward_fused_l1(valid_pcs, valid_masks, k_max=k_max, r_max=r_max)
+
+            losses: list[Tensor] = []
+            if self.knn_backend == "spatial_hash":
+                d_cat, i_cat = radius_knn_batch(valid_pcs, k=k_max, max_radius=r_max)
+                offset = 0
+                for pc_dev, mask_dev in zip(valid_pcs, valid_masks, strict=True):
+                    n_b = int(pc_dev.shape[0])
+                    k_b = min(k_max, n_b)
+                    d_b = d_cat[offset : offset + n_b, :k_b].unsqueeze(0)
+                    i_b = (i_cat[offset : offset + n_b, :k_b] - offset).clamp(0, n_b - 1).unsqueeze(0)
+                    offset += n_b
+                    pc_b = pc_dev.unsqueeze(0)
+                    mask_b = mask_dev.permute(1, 0).unsqueeze(0)
+                    precomputed = (d_b, i_b)
+                    losses.append(
+                        self.w_knn * self.knn_loss(pc_b, mask_b, precomputed=precomputed)
+                        + self.w_ball_q * self.ball_q_loss(pc_b, mask_b, precomputed=precomputed)
+                    )
+            else:
+                for pc_dev, mask_dev in zip(valid_pcs, valid_masks, strict=True):
+                    pc_b = pc_dev.unsqueeze(0)
+                    mask_b = mask_dev.permute(1, 0).unsqueeze(0)
+                    precomputed = knn_search(pc_b, k=k_max, backend=self.knn_backend)
+                    losses.append(
+                        self.w_knn * self.knn_loss(pc_b, mask_b, precomputed=precomputed)
+                        + self.w_ball_q * self.ball_q_loss(pc_b, mask_b, precomputed=precomputed)
+                    )
             return torch.stack(losses).mean()
+
+    def _forward_fused_l1(
+        self,
+        valid_pcs: list[Tensor],
+        valid_masks: list[Tensor],
+        *,
+        k_max: int,
+        r_max: float,
+    ) -> Tensor:
+        device = valid_masks[0].device
+        b_valid = len(valid_pcs)
+        sizes = [int(p.shape[0]) for p in valid_pcs]
+        m_total = sum(sizes)
+
+        with torch.no_grad():
+            if self.knn_backend == "spatial_hash":
+                dists, nbr_idx = radius_knn_batch(valid_pcs, k=k_max, max_radius=r_max)
+            else:
+                d_parts: list[Tensor] = []
+                i_parts: list[Tensor] = []
+                k_eff_global = min(k_max, max(m_total, 1))
+                offset = 0
+                for pc_dev in valid_pcs:
+                    n_b = int(pc_dev.shape[0])
+                    d_b, i_b = knn_search(pc_dev.unsqueeze(0), k=k_eff_global, backend=self.knn_backend)
+                    k_b = d_b.shape[-1]
+                    if k_b < k_eff_global:
+                        pad_d = torch.full(
+                            (n_b, k_eff_global - k_b), float("inf"), dtype=torch.float32, device=device
+                        )
+                        pad_i = (
+                            torch.arange(offset, offset + n_b, dtype=torch.long, device=device)
+                            .unsqueeze(1)
+                            .expand(n_b, k_eff_global - k_b)
+                        )
+                        d_parts.append(torch.cat([d_b[0], pad_d], dim=1))
+                        i_parts.append(torch.cat([i_b[0] + offset, pad_i], dim=1))
+                    else:
+                        d_parts.append(d_b[0])
+                        i_parts.append(i_b[0] + offset)
+                    offset += n_b
+                dists = torch.cat(d_parts, dim=0)
+                nbr_idx = torch.cat(i_parts, dim=0)
+
+            k_cols = int(dists.shape[1])
+            sizes_t = torch.tensor(sizes, dtype=torch.long, device=device)
+            n_per_pt = torch.repeat_interleave(sizes_t, sizes_t).unsqueeze(1)  # [M, 1]
+            k1_per_pt = n_per_pt.clamp(max=self.knn_loss.k)
+            k2_per_pt = n_per_pt.clamp(max=self.ball_q_loss.k)
+            inv_bn = 1.0 / (float(b_valid) * n_per_pt.to(torch.float32))
+            col_idx = torch.arange(k_cols, dtype=torch.long, device=device).unsqueeze(0)
+
+            w1 = torch.where(
+                (col_idx < k1_per_pt) & (dists <= self.knn_loss.radius),
+                (self.w_knn / k1_per_pt.to(torch.float32)) * inv_bn,
+                0.0,
+            )
+            w2 = torch.where(
+                (col_idx < k2_per_pt) & (dists <= self.ball_q_loss.radius),
+                (self.w_ball_q / k2_per_pt.to(torch.float32)) * inv_bn,
+                0.0,
+            )
+            edge_w = w1 + w2
+            self_ids = torch.arange(m_total, dtype=torch.long, device=device).unsqueeze(1)
+            edge_w = torch.where(nbr_idx == self_ids, 0.0, edge_w)
+
+        all_masks = torch.cat(
+            [m.transpose(0, 1).contiguous() for m in valid_masks], dim=0
+        )  # [M, K_slots]
+        return _FusedL1NeighborAutograd.apply(all_masks, nbr_idx, edge_w)

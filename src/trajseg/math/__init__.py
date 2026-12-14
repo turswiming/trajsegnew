@@ -10,6 +10,7 @@ from .neighborhood import (
     ball_query_search,
     gather_neighbors,
     knn_search,
+    radius_knn_batch,
     validate_knn_backend,
 )
 from .se3 import (
@@ -39,6 +40,7 @@ __all__ = [
     "knn_search",
     "optimize_se3_irls",
     "optimize_se3_l2_batched",
+    "radius_knn_batch",
     "se3_exp",
     "so3_exp",
     "unique_voxel_indices",

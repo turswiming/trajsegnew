@@ -11,7 +11,9 @@ from trajseg.math import (
     dynamic_voxelize,
     gather_neighbors,
     knn_search,
+    radius_knn_batch,
 )
+from trajseg.modeling.losses.point_smooth import BallQLoss, KnnLoss, PointSmoothLoss
 
 
 def test_compute_grid_size_matches_range() -> None:
@@ -68,3 +70,108 @@ def test_knn_and_ball_query_fallback() -> None:
     feats = torch.arange(6, dtype=torch.float32).view(1, 3, 2)
     gathered = gather_neighbors(feats, idx)
     assert gathered.shape == (1, 2, 3, 2)
+
+
+def test_radius_knn_batch_exact_parity_including_overflow_cells() -> None:
+    torch.manual_seed(42)
+    # Scene 0: sparse 0.2m-like surface cloud; Scene 1: dense cluster triggering overflow path; Scene 2: tiny (< k)
+    pc0 = torch.randn(180, 3) * 2.0
+    pc1 = torch.randn(90, 3) * 0.25
+    pc2 = torch.tensor([[0.0, 0.0, 0.0], [0.2, 0.0, 0.0], [0.59999, 0.0, 0.0], [5.0, 5.0, 5.0]])
+    pcs = [pc0, pc1, pc2]
+    k = 16
+    r_max = 0.6
+
+    # Force small max_cell_pts=4, max_cand_pts=20 so both fast vectorized & overflow paths execute
+    d_hash, i_hash = radius_knn_batch(pcs, k=k, max_radius=r_max, max_cell_pts=4, max_cand_pts=20)
+
+    offset = 0
+    for pc in pcs:
+        n_b = pc.shape[0]
+        exact_pw = torch.cdist(
+            pc.unsqueeze(0),
+            pc.unsqueeze(0),
+            p=2.0,
+            compute_mode="donot_use_mm_for_euclid_dist",
+        )[0]
+        d_ref_b, i_ref_b = torch.topk(exact_pw, k=min(k, n_b), dim=-1, largest=False, sorted=True)
+        k_b = d_ref_b.shape[1]
+        d_sub = d_hash[offset : offset + n_b, :k_b]
+        i_sub = i_hash[offset : offset + n_b, :k_b]
+        # Every index must stay strictly inside [offset, offset + n_b) (zero cross-batch leakage)
+        assert int(i_sub.min()) >= offset
+        assert int(i_sub.max()) < offset + n_b
+        # For every slot where true global distance <= r_max, spatial_hash distance & index match identically
+        within = d_ref_b <= r_max
+        assert torch.allclose(d_sub[within], d_ref_b[within], atol=1e-6)
+        assert torch.equal(i_sub[within] - offset, i_ref_b[within])
+        # No neighbor returned outside r_max may falsely claim distance <= r_max
+        assert torch.equal(d_sub <= r_max, within)
+        offset += n_b
+
+
+def test_fused_point_smooth_loss_and_backward_exact_parity() -> None:
+    torch.manual_seed(123)
+    pcs = [
+        torch.randn(120, 3) * 1.2,
+        torch.empty((0, 3)),  # empty cloud edge case
+        torch.randn(6, 3) * 0.2,  # n_pts < k_max edge case
+        torch.randn(85, 3) * 0.8,
+    ]
+    raw_logits = [
+        torch.randn(16, 120, requires_grad=True),
+        torch.empty((16, 0), requires_grad=True),
+        torch.randn(16, 6, requires_grad=True),
+        torch.randn(16, 85, requires_grad=True),
+    ]
+    masks_fused = [torch.softmax(lg, dim=0) for lg in raw_logits]
+
+    ps_hash = PointSmoothLoss(
+        w_knn=3.0,
+        w_ball_q=1.0,
+        knn_backend="spatial_hash",
+        knn_loss_params={"k": 8, "radius": 0.36, "loss_norm": 1},
+        ball_q_loss_params={"k": 16, "radius": 0.60, "loss_norm": 1},
+    )
+    loss_fused = ps_hash(pcs, masks_fused)
+    loss_fused.backward()
+    grads_fused = [lg.grad.detach().clone() for lg in raw_logits if lg.numel() > 0]
+
+    # Reference unfused eager computation via standalone KnnLoss + BallQLoss + chunked cdist
+    for lg in raw_logits:
+        lg.grad = None
+    masks_ref = [torch.softmax(lg, dim=0) for lg in raw_logits]
+    knn_ref = KnnLoss(k=8, radius=0.36, loss_norm=1)
+    ball_ref = BallQLoss(k=16, radius=0.60, loss_norm=1)
+    ref_losses = []
+    for pc, m in zip(pcs, masks_ref, strict=True):
+        if pc.shape[0] == 0:
+            continue
+        pc_b = pc.unsqueeze(0)
+        m_b = m.permute(1, 0).unsqueeze(0)
+        pre = knn_search(pc_b, k=16, backend="chunked")
+        ref_losses.append(3.0 * knn_ref(pc_b, m_b, precomputed=pre) + 1.0 * ball_ref(pc_b, m_b, precomputed=pre))
+    loss_ref = torch.stack(ref_losses).mean()
+    loss_ref.backward()
+    grads_ref = [lg.grad.detach().clone() for lg in raw_logits if lg.numel() > 0]
+
+    assert torch.allclose(loss_fused.detach(), loss_ref.detach(), atol=1e-5, rtol=1e-5)
+    for gf, gr in zip(grads_fused, grads_ref, strict=True):
+        assert torch.allclose(gf, gr, atol=1e-5, rtol=1e-5)
+
+    # Also verify non-L1 fallback path with spatial_hash matches chunked
+    ps_l2_hash = PointSmoothLoss(
+        knn_backend="spatial_hash",
+        knn_loss_params={"k": 8, "radius": 0.36, "loss_norm": 2},
+        ball_q_loss_params={"k": 16, "radius": 0.60, "loss_norm": 2},
+    )
+    ps_l2_chunk = PointSmoothLoss(
+        knn_backend="chunked",
+        knn_loss_params={"k": 8, "radius": 0.36, "loss_norm": 2},
+        ball_q_loss_params={"k": 16, "radius": 0.60, "loss_norm": 2},
+    )
+    assert torch.allclose(
+        ps_l2_hash(pcs, [m.detach() for m in masks_ref]),
+        ps_l2_chunk(pcs, [m.detach() for m in masks_ref]),
+        atol=1e-5,
+    )

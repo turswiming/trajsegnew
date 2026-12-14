@@ -84,7 +84,7 @@ loss:
   point_smooth:
     warmup_start_step: 200     # ~Epoch 0.22 at logical batch size 24
     warmup_end_step: 900       # ~Epoch 1.00 at logical batch size 24
-    knn_backend: "chunked"  # "chunked" (exact GPU/CPU KNN, zero NVRTC dependency), "keops", or "pytorch3d"
+    knn_backend: "spatial_hash"  # "spatial_hash" (O(N) 3D cell grid), "chunked", "keops", or "pytorch3d"
     max_points: null      # null = keep all voxels/points (no subsampling)
     w_knn: 3.0
     w_ball_q: 1.0

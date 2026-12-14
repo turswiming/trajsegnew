@@ -252,7 +252,12 @@ class DeltaFlowSeg(nn.Module):
         slots = self.mf_head(padded_feats, padded_pos, key_padding_mask=key_padding_mask)
         return self.object_mlp(slots.transpose(1, 2))  # [B, C_out, K]
 
-    def forward(self, batch: PointBatch) -> SegPrediction:
+    def forward(
+        self,
+        batch: PointBatch,
+        *,
+        detach_point_outputs: bool = False,
+    ) -> SegPrediction:
         pc_list = batch.points
         batch_size = len(pc_list)
         if batch_size == 0:
@@ -441,17 +446,31 @@ class DeltaFlowSeg(nn.Module):
 
                     if v_logits.shape[1] > 0:
                         v_probs = F.softmax(v_logits, dim=0)
-                        # Upsample exact voxel logits to every original valid point
-                        full_logits[:, valid_idx] = v_logits[:, p2v]
+                        src_logits = v_logits.detach() if detach_point_outputs else v_logits
+                        src_probs = v_probs.detach() if detach_point_outputs else v_probs
+                        # Upsample exact voxel logits & already-computed probabilities to valid points
+                        # without recomputing `F.softmax` over `[K, N_points]` (2.6x fewer exponentials).
+                        full_logits[:, valid_idx] = src_logits[:, p2v]
                         valid_mask[valid_idx] = True
+                        full_probs = torch.full(
+                            (num_slots, n_orig),
+                            1.0 / float(max(num_slots, 1)),
+                            dtype=torch.float32,
+                            device=device,
+                        )
+                        full_probs[:, valid_idx] = src_probs[:, p2v]
                         if input_masks is not None:
                             # Assign ground-filtered points to the dominant (background) slot so
                             # they neither create a phantom slot nor contaminate small object slots.
                             dom_slot = v_probs.mean(dim=1).argmax()
                             filtered_mask = ~valid_mask
                             full_logits[dom_slot, filtered_mask] = 10.0
+                            bg_logits = torch.zeros((num_slots, 1), dtype=torch.float32, device=device)
+                            bg_logits[dom_slot, 0] = 10.0
+                            full_probs[:, filtered_mask] = F.softmax(bg_logits, dim=0)
                     else:
                         v_probs = torch.empty((num_slots, 0), dtype=torch.float32, device=device)
+                        full_probs = F.softmax(full_logits, dim=0)
                     out_voxel_probs.append(v_probs)
                 else:
                     comb_b = point_features_list[b]
@@ -469,9 +488,10 @@ class DeltaFlowSeg(nn.Module):
                     else:
                         v_probs = torch.empty((num_slots, 0), dtype=torch.float32, device=device)
                     out_voxel_probs.append(v_probs)
+                    full_probs = F.softmax(full_logits, dim=0)
 
                 out_logits.append(full_logits)
-                out_probs.append(F.softmax(full_logits, dim=0))
+                out_probs.append(full_probs)
                 out_valid.append(valid_mask)
 
         return SegPrediction(

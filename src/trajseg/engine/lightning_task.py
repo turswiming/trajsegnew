@@ -77,7 +77,10 @@ class SegmentationTask(L.LightningModule):
 
     def training_step(self, batch: PointBatch, batch_idx: int) -> Tensor:
         del batch_idx
-        pred = self.model(batch)
+        pred = self.model(
+            batch,
+            detach_point_outputs=(self.config.loss.loss_level == "voxel"),
+        )
         loss_out = self.loss_composer(
             pred, batch, step=int(self.global_step), include_trajectory=True
         )
