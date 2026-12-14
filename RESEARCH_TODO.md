@@ -31,9 +31,9 @@
 2. **新暴露的核心瓶颈：刚体 `SE(3)` 分割的规范简并（Gauge Degeneracy）导致静态背景过分割（`act: 25.05 → 42.21 / 64`，`Rec50 = 0.4420` vs `Prec50 = 0.1154`）**：
    - 对同一刚体（尤其是遵循同一自车刚体运动 $(R_{\text{ego}}, t_{\text{ego}})$ 的静态背景建筑/路沿/植被），将其拆分为 $m$ 个空间连续的 Voronoi 子槽 $M_1 + \dots + M_m = \mathbf{1}_{\text{bg}}$ 时，每个子槽的最优 Kabsch 解均为 $(R_{\text{ego}}, t_{\text{ego}})$，此时 $\Delta \mathcal{L}_{\text{SE(3)}} \equiv 0$，且大块 Voronoi 内部 $\Delta \mathcal{L}_{\text{smooth}} \approx 0$。
    - `slot` 从 `32` 扩至 `64` 后，虽然前景召回率 `Rec50` 暴涨至 `44.2%`，但多余的 ~25 个槽把静态背景切成了 `>=100` 点的 Voronoi 块，在 OGC `PQ50` 中全部计为 `FP`，把 `Prec50` 稀释至 `0.1154`。
-3. **下一步有序单变量推进（紧随 `EXP022` 车载刚体增强收敛后）**：
-   - **方向 A（奥卡姆剃刀 / 最小描述长度 MDL 凹稀疏先验）**：为每个激活的 `SE(3)` 刚体自由度引入一行的凹质量复杂度代价 $\mathcal{L}_{\text{MDL}}(M) = \frac{1}{K}\sum_{k=1}^{K} \log\bigl(1 + \bar{m}_k / \tau\bigr)$（其中 $\bar{m}_k = \frac{1}{V}\sum_v M_{k,v}$，即监督学习 `EXP020` $\log(1+M_u)$ 的精确无监督对偶）。对真实运动前景车，合并入背景会导致 $\Delta \mathcal{L}_{\text{SE(3)}} \gg \lambda_{\text{MDL}}$ 故槽位保留；对零运动差异的冗余背景子槽，$\Delta \mathcal{L}_{\text{SE(3)}} = 0$ 而凹函数严格满足 $\log(1 + (\bar{m}_1+\bar{m}_2)/\tau) < \log(1+\bar{m}_1/\tau) + \log(1+\bar{m}_2/\tau)$，天然驱动静态背景坍缩回单一背景槽，释放 `Prec50` 与 `PQ50`。
-   - **方向 B（MODEST / OYSTER / LISO 多轮 Self-Training）**：以自监督高置信度实例伪标签驱动第 2 轮 `CE + Dice + 空槽对数稀疏`（复用 `EXP020` 验证的 `PQ50=0.507` 监督训练范式），同时消除静态负样本冲突与背景 Voronoi 碎片。
+3. **下一步待办（`SE(3)` 静态背景多槽规范简并 — 列为 TODO，优先走后处理而非硬改网络 Loss）**：
+   - **核心判断**：跨百米尺度的离散静态背景（道路两侧建筑、护栏、杆状物、植被）在物理空间本就不连通，强行用全局 Loss 逼迫神经网络把整帧静态背景塞进同一个 Slot，容易违背局部几何特征并误吞路边静止小车；这更适合作为**推理/评测阶段的后处理（Post-Processing）**而非神经网络前向职责。
+   - **后处理候选方向（待排查）**：(a) 基于估计的 $(R_k, t_k) \approx (R_{\text{ego}}, t_{\text{ego}})$ + 空间跨度/非紧凑度（bounding-box extent / eigenvalue aspect ratio）合并/剔除大尺度静态背景 Voronoi 槽；(b) 实例槽内部的 3D 连通域拆分（DBSCAN / Voxel Connected Components）与小碎块滤除；(c) 多轮 Self-Training 伪标签提取时结合上述几何后处理清洗静态背景。
 
 ## 5. [待办 / 暂缓] Infrastructure 工程改进清单（后续集中统一治理）
 1. **远端训练守护与日志流彻底解耦**：当前通过 `colab exec` 托管子进程虽然保住了 Colab Kernel 活跃度，但本机 Wi-Fi / DNS 闪断会导致本地 CLI WebSocket 断连（`RuntimeError: Connection was lost`），且多客户端重连需避让忙碌 Kernel。后续改为远端独立 Supervisor + 轻量状态心跳文件，使本机断网重连只做无状态增量拉流。
