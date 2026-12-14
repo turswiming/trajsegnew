@@ -35,6 +35,12 @@
    - **方向 A（奥卡姆剃刀 / 最小描述长度 MDL 凹稀疏先验）**：为每个激活的 `SE(3)` 刚体自由度引入一行的凹质量复杂度代价 $\mathcal{L}_{\text{MDL}}(M) = \frac{1}{K}\sum_{k=1}^{K} \log\bigl(1 + \bar{m}_k / \tau\bigr)$（其中 $\bar{m}_k = \frac{1}{V}\sum_v M_{k,v}$，即监督学习 `EXP020` $\log(1+M_u)$ 的精确无监督对偶）。对真实运动前景车，合并入背景会导致 $\Delta \mathcal{L}_{\text{SE(3)}} \gg \lambda_{\text{MDL}}$ 故槽位保留；对零运动差异的冗余背景子槽，$\Delta \mathcal{L}_{\text{SE(3)}} = 0$ 而凹函数严格满足 $\log(1 + (\bar{m}_1+\bar{m}_2)/\tau) < \log(1+\bar{m}_1/\tau) + \log(1+\bar{m}_2/\tau)$，天然驱动静态背景坍缩回单一背景槽，释放 `Prec50` 与 `PQ50`。
    - **方向 B（MODEST / OYSTER / LISO 多轮 Self-Training）**：以自监督高置信度实例伪标签驱动第 2 轮 `CE + Dice + 空槽对数稀疏`（复用 `EXP020` 验证的 `PQ50=0.507` 监督训练范式），同时消除静态负样本冲突与背景 Voronoi 碎片。
 
+## 5. [待办 / 暂缓] Infrastructure 工程改进清单（后续集中统一治理）
+1. **远端训练守护与日志流彻底解耦**：当前通过 `colab exec` 托管子进程虽然保住了 Colab Kernel 活跃度，但本机 Wi-Fi / DNS 闪断会导致本地 CLI WebSocket 断连（`RuntimeError: Connection was lost`），且多客户端重连需避让忙碌 Kernel。后续改为远端独立 Supervisor + 轻量状态心跳文件，使本机断网重连只做无状态增量拉流。
+2. **Aim 与 TensorBoard 无重启增量流式同步**：当前 `sync_tb_to_aim.py` 采用全量重建 `.aim` 目录（需重启 `aim up` 进程）；后续改为记录每个实验最后导入的 `step` 游标做增量 `Run(run_hash=...)` 写入，或直接在 Lightning `Callback` 中双写，实现网页零刷新/零重启实时追平。
+3. **非地面点云紧凑缓存跨进程复用**：当前 `SegTrainDataset` / `SegValDataset` 的按位压缩 `pypatchworkpp` 掩码缓存在 DataLoader Worker 进程内存中（单次训练第 2 轮起零开销，但新实验重启进程时第 1 轮仍需重算一次）；后续可将 `packbits` 掩码落盘为旁路 `.ngmask.npz` 或写入紧凑 `.h5`，彻底消除新实验首轮 CPU 预热。
+4. **Checkpoint 结构版本化与旧实验兼容加载**：为模型投影头/配置 schema 增加显式版本号，使 `trajseg-eval` 评测早期历史实验（如 `EXP010` 旧版无 `LayerNorm` 投影头）时无需外部适配脚本。
+
 ## 4. 监督学习上限推进完整实验台账（AV2 `seg_val` 120 训练场景 / 30 独立盲测场景）
 | 实验编号 | 核心设定 | 参数量 | `val/miou` | `mov` | `sta` | `AP50` | `PQ50` | `F150` | `Prec50` / `Rec50` | `RI` | `act` |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
