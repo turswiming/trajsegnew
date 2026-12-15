@@ -193,8 +193,8 @@ def main() -> None:
         m = accs[name].compute()
         s = stats[name]
         print(
-            f"{name:16s} | {m['val/miou']:6.4f} | {m['val/miou_moving']:6.4f} | {m['val/miou_static']:6.4f} | "
-            f"{m['val/recall']:6.4f} | {m['val/pq']:6.4f} | {m['val/ri']:6.4f} | "
+            f"{name:16s} | {m['miou']:6.4f} | {m['miou_moving']:6.4f} | {m['miou_static']:6.4f} | "
+            f"{m['recall']:6.4f} | {m['pq']:6.4f} | {m['ri']:6.4f} | "
             f"{np.mean(s['sta_pur']):6.4f} | {np.mean(s['fg_pur']):6.4f} | "
             f"{np.mean(s['n_sp']):6.1f} | {np.mean(s['ms']):6.1f}"
         )
