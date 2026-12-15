@@ -1,7 +1,7 @@
 """Evaluate Oracle Under-Segmentation Upper Bound of Outdoor LiDAR Geometric Superpoints on AV2 seg_val.
 
 Assigns each geometric superpoint its majority ground-truth instance label and computes:
-  - Official `evaluate_frame_metrics` (`mIoU`, `mov`, `sta`, `Rec50`, `Prec50`, `PQ50`, `F1@50`, `RI`)
+  - Official `OGCEvalAccumulator` metrics (`mIoU`, `mov`, `sta`, `Rec50`, `Prec50`, `PQ50`, `F1@50`, `RI`)
   - Static Foreground Purity (`sta_purity`): fraction of static foreground points residing in a
     superpoint with >= 90% single-instance purity (direct measure of foreground under-segmentation!)
   - Mean superpoints per frame and runtime (ms/frame).
@@ -11,15 +11,15 @@ from __future__ import annotations
 
 import argparse
 import time
-from pathlib import Path
 
 import numpy as np
 import torch
 
-from trajseg.core import load_config
+from trajseg.core import SegPrediction, load_config
 from trajseg.engine import build_datamodule
-from trajseg.evaluation.metrics import evaluate_frame_metrics
+from trajseg.math import compute_ego_residuals
 from trajseg.math.superpoints import build_geometric_superpoints
+from trajseg.modeling import OGCEvalAccumulator
 
 
 def _voxelize_points(pts: torch.Tensor, voxel_size: float = 0.2) -> tuple[torch.Tensor, np.ndarray]:
@@ -40,22 +40,22 @@ def _oracle_from_superpoints(
     gt_labels: np.ndarray,
     moving_mask: np.ndarray,
     min_instance_points: int = 100,
-) -> tuple[np.ndarray, float, float]:
-    """Assign each superpoint its majority GT label and compute foreground purity stats."""
+) -> tuple[torch.Tensor, float, float]:
+    """Assign each superpoint its majority GT label, returning one-hot `[K, N]` mask + purity stats."""
     n = sp_pts.shape[0]
     oracle_pred = np.zeros((n,), dtype=np.int64)
     if n == 0:
-        return oracle_pred, 0.0, 0.0
+        return torch.zeros((1, 0), dtype=torch.float32), 0.0, 0.0
 
-    # Group point indices by superpoint id
     order = np.argsort(sp_pts, kind="mergesort")
     sorted_sp = sp_pts[order]
     splits = np.flatnonzero(np.diff(sorted_sp)) + 1
     groups = np.split(order, splits)
 
-    # Identify valid static & moving GT instances (>= min_instance_points)
     gt_vals, gt_cnts = np.unique(gt_labels, return_counts=True)
-    valid_fg = set(int(v) for v, c in zip(gt_vals, gt_cnts, strict=True) if v > 0 and c >= min_instance_points)
+    valid_fg = {
+        int(v) for v, c in zip(gt_vals, gt_cnts, strict=True) if v > 0 and c >= min_instance_points
+    }
 
     sta_total = 0
     sta_pure = 0
@@ -70,7 +70,6 @@ def _oracle_from_superpoints(
         purity = float(cnts[maj_idx]) / float(len(g))
         oracle_pred[g] = maj_lbl
 
-        # Measure purity specifically on valid foreground points inside this superpoint
         for idx_pt in g:
             lbl = int(gt_labels[idx_pt])
             if lbl in valid_fg:
@@ -83,8 +82,14 @@ def _oracle_from_superpoints(
                     if is_pure:
                         sta_pure += 1
 
+    # Remap unique predicted labels to compact `[0..K-1]` one-hot `[K, N]`
+    uniq, inv = np.unique(oracle_pred, return_inverse=True)
+    k = max(int(len(uniq)), 1)
+    probs = torch.zeros((k, n), dtype=torch.float32)
+    probs[torch.from_numpy(inv), torch.arange(n)] = 1.0
+
     return (
-        oracle_pred,
+        probs,
         (sta_pure / max(sta_total, 1)),
         (fg_pure / max(fg_total, 1)),
     )
@@ -93,7 +98,7 @@ def _oracle_from_superpoints(
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--data_dir", required=True, help="Path to AV2 seg_val directory.")
-    parser.add_argument("--max_frames", type=int, default=400, help="Frames to evaluate (0 = all).")
+    parser.add_argument("--max_frames", type=int, default=150, help="Frames to evaluate (0 = all).")
     parser.add_argument("--voxel_size", type=float, default=0.2)
     parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args()
@@ -102,12 +107,13 @@ def main() -> None:
         overrides=[
             f"data.val_dir={args.data_dir}",
             "training.val_batch_size=1",
-            "training.num_workers=4",
+            "training.num_workers=0",
         ]
     )
     dm = build_datamodule(cfg)
     dm.setup("validate")
     loader = dm.val_dataloader()
+    ev = cfg.eval
 
     configs = [
         ("1_euc_r055", dict(mode="euclidean", r_edge=0.55)),
@@ -117,28 +123,27 @@ def main() -> None:
         ("5_lccp_strict", dict(mode="lccp", r_edge=0.55, sparse_r_edge=0.40, normal_cos_thresh=0.86, concavity_thresh=0.08, convex_allow_thresh=0.22)),
     ]
 
-    agg = {
-        name: {
-            "miou": [], "mov": [], "sta": [], "rec": [], "prec": [], "pq": [], "ri": [],
-            "sta_pur": [], "fg_pur": [], "n_sp": [], "ms": [],
-        }
-        for name, _ in configs
-    }
+    accs = {name: OGCEvalAccumulator() for name, _ in configs}
+    stats = {name: {"sta_pur": [], "fg_pur": [], "n_sp": [], "ms": []} for name, _ in configs}
 
     n_seen = 0
     for batch in loader:
         if args.max_frames > 0 and n_seen >= args.max_frames:
             break
-        pts = batch.pc0[0].to(args.device)
-        flow = batch.flow[0].cpu().numpy()
-        gt = batch.gt_labels[0].cpu().numpy()
+        pts = batch.points[0][:, :3].to(args.device)
+        flow = batch.flows[0].to(args.device)
+        gt = batch.instance_labels[0].cpu().numpy()
         if pts.shape[0] == 0:
             continue
 
-        # Approximate moving mask using ego-residual > 0.05 (consistent with eval)
-        flow_norm = np.linalg.norm(flow, axis=-1)
-        # Quick median ego flow proxy for purity breakdown
-        moving_mask = flow_norm > (np.median(flow_norm) + 0.10)
+        ego_res = compute_ego_residuals(
+            pts,
+            flow,
+            num_iters=ev.ego_irls_iters,
+            damping=ev.ego_damping,
+            downsample_ratio=ev.ego_downsample_ratio,
+        )
+        moving_mask = (ego_res > ev.moving_threshold).cpu().numpy()
 
         vox_pts, pt_to_vox = _voxelize_points(pts, voxel_size=args.voxel_size)
 
@@ -148,34 +153,34 @@ def main() -> None:
             dt_ms = (time.perf_counter() - t0) * 1000.0
             sp_pts = sp_vox[pt_to_vox]
 
-            oracle_pred, sta_pur, fg_pur = _oracle_from_superpoints(
-                sp_pts, gt, moving_mask, min_instance_points=cfg.eval.min_instance_points
+            probs, sta_pur, fg_pur = _oracle_from_superpoints(
+                sp_pts, gt, moving_mask, min_instance_points=ev.min_instance_points
             )
-            m = evaluate_frame_metrics(
-                oracle_pred,
-                gt,
-                flow,
-                pts.cpu().numpy(),
-                min_instance_points=cfg.eval.min_instance_points,
-                moving_threshold=cfg.eval.moving_threshold,
+            pred = SegPrediction(
+                mask_logits=[probs.to(args.device)],
+                pred_masks=[probs.to(args.device)],
+                valid_masks=[torch.ones((pts.shape[0],), dtype=torch.bool, device=args.device)],
+                voxel_points=None,
+                voxel_pred_masks=None,
+                point_to_voxel=None,
+                valid_point_idxes=None,
             )
-            a = agg[name]
-            a["miou"].append(m["miou"])
-            if not np.isnan(m["miou_moving"]):
-                a["mov"].append(m["miou_moving"])
-            if not np.isnan(m["miou_static"]):
-                a["sta"].append(m["miou_static"])
-            a["rec"].append(m["recall"])
-            a["prec"].append(m["precision"])
-            a["pq"].append(m["pq"])
-            a["ri"].append(m["ri"])
-            a["sta_pur"].append(sta_pur)
-            a["fg_pur"].append(fg_pur)
-            a["n_sp"].append(n_sp)
-            a["ms"].append(dt_ms)
+            accs[name].update(
+                pred,
+                batch.to(args.device),
+                motion_threshold=ev.moving_threshold,
+                ego_irls_iters=ev.ego_irls_iters,
+                ego_damping=ev.ego_damping,
+                ego_downsample=ev.ego_downsample_ratio,
+                min_points=ev.min_instance_points,
+            )
+            stats[name]["sta_pur"].append(sta_pur)
+            stats[name]["fg_pur"].append(fg_pur)
+            stats[name]["n_sp"].append(n_sp)
+            stats[name]["ms"].append(dt_ms)
 
         n_seen += 1
-        if n_seen % 100 == 0:
+        if n_seen % 50 == 0:
             print(f"[progress] evaluated {n_seen} frames...", flush=True)
 
     print(f"\n=== SUPERPOINT ORACLE BENCHMARK ({n_seen} AV2 seg_val frames, vox={args.voxel_size}m) ===")
@@ -185,12 +190,13 @@ def main() -> None:
     )
     print("-" * 106)
     for name, _ in configs:
-        a = agg[name]
+        m = accs[name].compute()
+        s = stats[name]
         print(
-            f"{name:16s} | {np.mean(a['miou']):6.4f} | {np.mean(a['mov']):6.4f} | {np.mean(a['sta']):6.4f} | "
-            f"{np.mean(a['rec']):6.4f} | {np.mean(a['pq']):6.4f} | {np.mean(a['ri']):6.4f} | "
-            f"{np.mean(a['sta_pur']):6.4f} | {np.mean(a['fg_pur']):6.4f} | "
-            f"{np.mean(a['n_sp']):6.1f} | {np.mean(a['ms']):6.1f}"
+            f"{name:16s} | {m['val/miou']:6.4f} | {m['val/miou_moving']:6.4f} | {m['val/miou_static']:6.4f} | "
+            f"{m['val/recall']:6.4f} | {m['val/pq']:6.4f} | {m['val/ri']:6.4f} | "
+            f"{np.mean(s['sta_pur']):6.4f} | {np.mean(s['fg_pur']):6.4f} | "
+            f"{np.mean(s['n_sp']):6.1f} | {np.mean(s['ms']):6.1f}"
         )
 
 
