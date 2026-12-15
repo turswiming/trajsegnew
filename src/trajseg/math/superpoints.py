@@ -64,9 +64,17 @@ def estimate_local_geometry(
 
     # Local 3x3 covariance matrices [M, 3, 3]
     cov = torch.bmm(diff.transpose(1, 2), diff) / denom.clamp_min(1.0)
-    # Add tiny isotropic jitter for numerical stability on degenerate (<3 pt) neighborhoods
+    # Chunked 3x3 symmetric eigendecomposition avoids cuSOLVER giant workspace allocations on large M
     eye = torch.eye(3, device=device, dtype=torch.float32).unsqueeze(0)
-    eigvals, eigvecs = torch.linalg.eigh(cov + 1e-6 * eye)
+    eigvals_list: list[Tensor] = []
+    eigvecs_list: list[Tensor] = []
+    chunk = 8192
+    for s in range(0, m, chunk):
+        ev, evec = torch.linalg.eigh(cov[s : s + chunk] + 1e-6 * eye)
+        eigvals_list.append(ev)
+        eigvecs_list.append(evec)
+    eigvals = torch.cat(eigvals_list, dim=0)
+    eigvecs = torch.cat(eigvecs_list, dim=0)
     # `eigh` returns ascending eigenvalues: λ3 <= λ2 <= λ1
     l3 = eigvals[:, 0].clamp_min(0.0)
     l2 = eigvals[:, 1].clamp_min(0.0)
