@@ -50,6 +50,12 @@ class LossComposer(nn.Module):
                 max_points=cfg.point_smooth.max_points,
                 knn_loss_params=asdict(cfg.point_smooth.knn_loss_params),
                 ball_q_loss_params=asdict(cfg.point_smooth.ball_q_loss_params),
+                surface_aware=cfg.point_smooth.surface_aware,
+                surface_normal_cos=cfg.point_smooth.surface_normal_cos,
+                surface_planarity_thresh=cfg.point_smooth.surface_planarity_thresh,
+                surface_sparse_radius=cfg.point_smooth.surface_sparse_radius,
+                surface_concavity_thresh=cfg.point_smooth.surface_concavity_thresh,
+                surface_repulsion_weight=cfg.point_smooth.surface_repulsion_weight,
             )
             if cfg.point_smooth_weight > 0.0
             else None

@@ -165,6 +165,12 @@ class PointSmoothConfig:
     w_ball_q: float = MISSING
     knn_loss_params: NeighborLossConfig = field(default_factory=NeighborLossConfig)
     ball_q_loss_params: NeighborLossConfig = field(default_factory=NeighborLossConfig)
+    surface_aware: bool = False
+    surface_normal_cos: float = 0.82
+    surface_planarity_thresh: float = 0.25
+    surface_sparse_radius: float = 0.45
+    surface_concavity_thresh: float = 0.12
+    surface_repulsion_weight: float = 0.0
 
     def validate(self) -> None:
         if self.knn_backend not in {"spatial_hash", "keops", "chunked", "pytorch3d"}:

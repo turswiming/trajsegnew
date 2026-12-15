@@ -11,6 +11,7 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from trajseg.math import gather_neighbors, knn_search, radius_knn_batch, validate_knn_backend
+from trajseg.math.superpoints import estimate_local_geometry
 
 
 class _FusedL1NeighborAutograd(torch.autograd.Function):
@@ -40,6 +41,31 @@ class _FusedL1NeighborAutograd(torch.autograd.Function):
             s = torch.sign(all_masks - all_masks.index_select(0, idx_j)).mul_(wj)
             grad_m.add_(s)
             grad_m.index_add_(0, idx_j, s.neg_())
+        return grad_m, None, None
+
+
+class _FusedDotNeighborAutograd(torch.autograd.Function):
+    """Memory-lean O(M*K) exact autograd for weighted dot-product repulsion `sum(w_ij * (M_i · M_j))`."""
+
+    @staticmethod
+    def forward(ctx: Any, all_masks: Tensor, nbr_idx: Tensor, edge_w: Tensor) -> Tensor:
+        total = all_masks.new_zeros(())
+        for j in range(nbr_idx.shape[1]):
+            idx_j = nbr_idx[:, j]
+            dot = (all_masks * all_masks.index_select(0, idx_j)).sum(dim=-1)
+            total = total + (dot * edge_w[:, j]).sum()
+        ctx.save_for_backward(all_masks, nbr_idx, edge_w)
+        return total
+
+    @staticmethod
+    def backward(ctx: Any, grad_out: Tensor) -> tuple[Tensor, None, None]:
+        all_masks, nbr_idx, edge_w = ctx.saved_tensors
+        grad_m = torch.zeros_like(all_masks)
+        for j in range(nbr_idx.shape[1]):
+            idx_j = nbr_idx[:, j]
+            wj = (edge_w[:, j] * grad_out).unsqueeze(-1)
+            grad_m.add_(all_masks.index_select(0, idx_j).mul(wj))
+            grad_m.index_add_(0, idx_j, all_masks.mul(wj))
         return grad_m, None, None
 
 
@@ -164,6 +190,12 @@ class PointSmoothLoss(nn.Module):
         max_points: int | None = None,
         knn_loss_params: dict[str, Any] | None = None,
         ball_q_loss_params: dict[str, Any] | None = None,
+        surface_aware: bool = False,
+        surface_normal_cos: float = 0.82,
+        surface_planarity_thresh: float = 0.25,
+        surface_sparse_radius: float = 0.45,
+        surface_concavity_thresh: float = 0.12,
+        surface_repulsion_weight: float = 0.0,
     ) -> None:
         super().__init__()
         self.w_knn = float(w_knn)
@@ -173,6 +205,12 @@ class PointSmoothLoss(nn.Module):
         self.max_points = int(max_points) if max_points is not None else None
         self.knn_loss = KnnLoss(**(dict(knn_loss_params) if knn_loss_params else {}))
         self.ball_q_loss = BallQLoss(**(dict(ball_q_loss_params) if ball_q_loss_params else {}))
+        self.surface_aware = bool(surface_aware)
+        self.surface_normal_cos = float(surface_normal_cos)
+        self.surface_planarity_thresh = float(surface_planarity_thresh)
+        self.surface_sparse_radius = float(surface_sparse_radius)
+        self.surface_concavity_thresh = float(surface_concavity_thresh)
+        self.surface_repulsion_weight = float(surface_repulsion_weight)
 
     def forward(self, pcs: Sequence[Tensor], masks: Sequence[Tensor]) -> Tensor:
         if not pcs:
@@ -305,7 +343,56 @@ class PointSmoothLoss(nn.Module):
             self_ids = torch.arange(m_total, dtype=torch.long, device=device).unsqueeze(1)
             edge_w = torch.where(nbr_idx == self_ids, 0.0, edge_w)
 
+            rep_w: Tensor | None = None
+            if self.surface_aware:
+                normals, planarity, _, valid_counts = estimate_local_geometry(
+                    valid_pcs, k_pca=16, r_pca=0.85
+                )
+                safe_nbr = nbr_idx.clamp(0, m_total - 1)
+                n_i = normals.unsqueeze(1)
+                n_j = normals[safe_nbr]
+                cos_n = (n_i * n_j).sum(dim=-1)
+
+                both_dense = (valid_counts.unsqueeze(1) >= 6) & (valid_counts[safe_nbr] >= 6)
+                both_planar = (planarity.unsqueeze(1) >= self.surface_planarity_thresh) & (
+                    planarity[safe_nbr] >= self.surface_planarity_thresh
+                )
+                all_pts = torch.cat(valid_pcs, dim=0)
+                d_ij = (all_pts[safe_nbr] - all_pts.unsqueeze(1)) / dists.clamp_min(1e-5).unsqueeze(-1)
+                convexity = ((n_j - n_i) * d_ij).sum(dim=-1)
+
+                # 3-way geometric edge partition:
+                # 1) Smooth intra-surface -> L1 attract
+                # 2) Concave inter-object crease (cos_n < thresh & concave) -> optional M_i · M_j repel
+                # 3) Convex corner (e.g. car roof <-> door) -> neutral (0 weight; FlowSmooth decides merge)
+                same_surface = (
+                    both_dense
+                    & both_planar
+                    & (cos_n >= self.surface_normal_cos)
+                    & (convexity >= -self.surface_concavity_thresh)
+                ) | ((~both_dense) & (dists <= self.surface_sparse_radius))
+                edge_w = torch.where(same_surface, edge_w, 0.0)
+
+                if self.surface_repulsion_weight > 0.0:
+                    is_concave = (
+                        both_dense
+                        & both_planar
+                        & (nbr_idx != self_ids)
+                        & (col_idx < k2_per_pt)
+                        & (dists <= self.ball_q_loss.radius)
+                        & (cos_n < self.surface_normal_cos)
+                        & (convexity < -self.surface_concavity_thresh)
+                    )
+                    rep_w = torch.where(
+                        is_concave,
+                        (self.surface_repulsion_weight / k2_per_pt.to(torch.float32)) * inv_bn,
+                        0.0,
+                    )
+
         all_masks = torch.cat(
             [m.transpose(0, 1).contiguous() for m in valid_masks], dim=0
         )  # [M, K_slots]
-        return _FusedL1NeighborAutograd.apply(all_masks, nbr_idx, edge_w)
+        loss = _FusedL1NeighborAutograd.apply(all_masks, nbr_idx, edge_w)
+        if rep_w is not None:
+            loss = loss + _FusedDotNeighborAutograd.apply(all_masks, nbr_idx, rep_w)
+        return loss

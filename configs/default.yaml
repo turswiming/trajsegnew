@@ -97,6 +97,12 @@ loss:
       k: 16
       radius: 0.6
       loss_norm: 1
+    surface_aware: false          # Gate smoothness by sensor-oriented PCA normal continuity (breaks concave creases)
+    surface_normal_cos: 0.82      # Minimum cos(n_i, n_j) to smooth across dense planar edges
+    surface_planarity_thresh: 0.25
+    surface_sparse_radius: 0.45   # Tighter Euclidean fallback for genuinely sparse far-range voxels
+    surface_concavity_thresh: 0.12
+    surface_repulsion_weight: 0.0 # Optional smooth M_i · M_j repulsion across dense concave creases
 
   trajectory:
     steps: [2, 4]              # Multi-step horizons (SSL_trajectory_step_t - step_0)
